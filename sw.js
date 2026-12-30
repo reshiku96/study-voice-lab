@@ -1,0 +1,97 @@
+"use strict";
+
+// Keep the scope in the cache key: GitHub Pages repositories share an origin.
+const CACHE_NAMESPACE = "study-voice-lab-v1234974229347161615";
+const SCOPE_URL = new URL(self.registration.scope);
+const SCOPE_SUFFIX = `::${SCOPE_URL.href}`;
+const CACHE_NAME = `${CACHE_NAMESPACE}${SCOPE_SUFFIX}`;
+const INDEX_URL = new URL("index.html", SCOPE_URL).href;
+const APP_SHELL = [
+  "index.html",
+  "app.js",
+  "styles.css",
+  "speech-utils.js",
+  "manifest.webmanifest",
+  "icon.svg",
+].map((path) => new URL(path, SCOPE_URL).href);
+const APP_SHELL_URLS = new Set(APP_SHELL);
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      // File names stay the same across releases. Bypass the HTTP cache during
+      // installation so old responses cannot populate the new offline cache.
+      await cache.addAll(APP_SHELL.map((url) => new Request(url, { cache: "reload" })));
+      await self.skipWaiting();
+    })(),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      const names = await caches.keys();
+      const oldOwnCaches = names.filter((name) => {
+        if (name === CACHE_NAME || !name.endsWith(SCOPE_SUFFIX)) return false;
+        const namespace = name.slice(0, -SCOPE_SUFFIX.length);
+        return /^study-voice-lab-v\d+$/.test(namespace);
+      });
+      await Promise.all(oldOwnCaches.map((name) => caches.delete(name)));
+      await self.clients.claim();
+    })(),
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  if (request.method !== "GET") return;
+
+  const url = new URL(request.url);
+  if (url.origin !== SCOPE_URL.origin) return;
+  if (!url.pathname.startsWith(SCOPE_URL.pathname)) return;
+
+  if (request.mode === "navigate") {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        // This diagnostic app has one entry page, also used when offline.
+        return (await cache.match(INDEX_URL)) || fetch(request);
+      })(),
+    );
+    return;
+  }
+
+  // Only the explicit app shell belongs in this cache; never cache user data.
+  if (!APP_SHELL_URLS.has(url.href)) return;
+  event.respondWith(
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(request);
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response.ok && response.type === "basic") {
+        await cache.put(request, response.clone());
+      }
+      return response;
+    })(),
+  );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type !== "OFFLINE_STATUS" || !event.ports?.[0]) return;
+  event.waitUntil(
+    (async () => {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const resources = await Promise.all(APP_SHELL.map((url) => cache.match(url)));
+        event.ports[0].postMessage({
+          type: "OFFLINE_STATUS", ready: resources.every(Boolean),
+          version: CACHE_NAMESPACE, cacheName: CACHE_NAME,
+        });
+      } catch {
+        event.ports[0].postMessage({ type: "OFFLINE_STATUS", ready: false, version: CACHE_NAMESPACE });
+      }
+    })(),
+  );
+});
