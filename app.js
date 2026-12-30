@@ -1,10 +1,11 @@
 import { splitSentences, graphemes, classifyVoice, getBoundaryRange, summarizeBoundaries } from './speech-utils.js';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 
 const METHODS = { both: 'A', lang: 'B', voice: 'C', default: '預設' };
 const HEARD = { yue: '廣東話', cmn: '普通話', silent: '無聲', other: '其他' };
 const lines = new Map();
+const book = { open: false, page: 0, count: 1, stride: 0, anchor: 0, offsets: [], queued: false };
 const runTime = new Intl.DateTimeFormat('zh-HK', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const STORAGE_KEY = 'study-voice-lab-v1';
 const MAX_RUNS = 60;
@@ -17,6 +18,7 @@ const LEGACY_PLACEHOLDER = [
   '花園裡有𠮷字、笑臉😊，還有一朵紫色的小花！',
 ].join(String.fromCharCode(10));
 const $ = (id) => document.getElementById(id);
+const reader = $('sentences');
 const synth = window.speechSynthesis;
 const supported = Boolean(synth && window.SpeechSynthesisUtterance);
 const languageNames = { yue: '廣東話', cmn: '普通話' };
@@ -99,12 +101,33 @@ function refreshVoices(reason = 'manual') {
     status('可用的聲線已更改，請確認選擇後再試聽。');
   }
 }
+// Web Speech exposes no quality property. Only report explicit labels in
+// the browser's name or identifier. The synthesizer may use another asset.
+function voiceLabel(voice) {
+  const label = [voice.name, voice.voiceURI].join(' ');
+  if (/\bpremium\b|優質版|优质版|特級版|特级版/i.test(label)) return 'Premium';
+  if (/\benhanced\b|增強版|增强版|加強版|加强版/i.test(label)) return '增強版';
+  if (/\bcompact\b|精簡版|精简版/i.test(label)) return '精簡版';
+  return '';
+}
+function showVoiceLabel() {
+  const selected = chosenVoice();
+  if (!selected) {
+    $('voice-help').textContent = '請先下載聲音，再重新取得聲線。瀏覽器可能未提供已下載的聲音。';
+    return;
+  }
+  const label = voiceLabel(selected);
+  const alternatives = localChoices(state.language).some((v) => ['增強版', 'Premium'].includes(voiceLabel(v)));
+  const info = label ? '瀏覽器標示為' + label + '，實際音質需試聽。' : '這把聲線的音質版本未確認。';
+  $('voice-help').textContent = info + (alternatives ? '' : '清單中未見標明增強版或 Premium 的本機聲線。');
+}
 function renderVoiceSelect() {
   const candidates = localChoices(state.language);
   const select = $('voice-select'); select.replaceChildren();
   for (const voice of candidates) {
     const option = document.createElement('option'); option.value = voiceKey(voice);
-    option.textContent = voice.name + ' · ' + voice.lang + (voice.default ? '（瀏覽器預設）' : '');
+    const label = voiceLabel(voice);
+    option.textContent = (label ? '〔' + label + '〕' : '') + voice.name + ' · ' + voice.lang + (voice.default ? '（瀏覽器預設）' : '');
     select.append(option);
   }
   const preferred = candidates.find((v) => voiceKey(v) === state.preferredVoices[state.language]);
@@ -116,9 +139,7 @@ function renderVoiceSelect() {
     option.textContent = '未找到本機' + languageNames[state.language] + '聲線'; select.append(option);
   }
   select.disabled = !selected;
-  $('voice-help').textContent = selected
-    ? '選單只列出瀏覽器提供的本機聲線，無法確認是否為增強版。'
-    : '請先下載聲音，再重新取得聲線。瀏覽器可能未提供已下載的聲音。';
+  showVoiceLabel();
   renderMethods();
 }
 function autoAllowed() { return $('allow-auto').checked === true; }
@@ -171,13 +192,16 @@ function renderVoiceTable() {
 }
 function renderControls() {
   for (const language of ['yue', 'cmn']) $('lang-' + language).setAttribute('aria-pressed', String(language === state.language));
+  $('reader-language').textContent = languageNames[state.language];
+  $('reader-language').setAttribute('aria-label', '目前用' + languageNames[state.language] + '，按下切換至' + languageNames[state.language === 'yue' ? 'cmn' : 'yue']);
   $('rate').value = state.rate; $('rate-value').textContent = `${state.rate.toFixed(1)}×`;
   document.documentElement.style.setProperty('--reader-size', `${state.fontSize}px`);
   $('font-down').disabled = state.fontSize <= 23; $('font-up').disabled = state.fontSize >= 43;
 }
 function registerLine(sentence, index) {
-  const paragraph = document.createElement('button');
-  paragraph.type = 'button';
+  const paragraph = document.createElement('span');
+  paragraph.setAttribute('role', 'button');
+  paragraph.tabIndex = 0;
   paragraph.className = 'sentence';
   paragraph.dataset.sentence = sentence.id;
   paragraph.dataset.number = index + 1;
@@ -194,9 +218,15 @@ function registerLine(sentence, index) {
     for (let i = character.start; i < character.end; i++) byOffset[i] = letters.length;
     letters.push({ ...character, span });
   }
+  paragraph.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    if (!event.repeat) paragraph.click();
+  });
   paragraph.addEventListener('click', (event) => {
     if (suppressNextClick && event.detail !== 0) { suppressNextClick = false; return; }
     if (window.getSelection()?.toString()) return;
+    if (event.target.classList.contains('character') && !event.target.textContent.trim()) return;
     selectSentence(sentence.id);
     speak(selectedSentence(), state.method, false);
   });
@@ -220,24 +250,124 @@ function renderSentences() {
   const previous = new Map(lines);
   lines.clear();
   // Reuse unchanged rows while typing, including their cached UTF-16 positions.
-  const rows = state.sentences.map((sentence, index) => {
+  const rows = [];
+  let end = 0;
+  // Split points determine speech only. Keep spaces, blank lines, indentation
+  // and any other characters outside the speech ranges exactly as typed.
+  function appendGap(until) {
+    if (end >= until) return;
+    const gap = document.createElement('span');
+    gap.className = 'text-gap';
+    gap.textContent = state.text.slice(end, until);
+    rows.push(gap);
+  }
+  state.sentences.forEach((sentence, index) => {
+    appendGap(sentence.start);
     let line = previous.get(sentence.id);
     if (line?.sentence.text !== sentence.text) line = registerLine(sentence, index);
     else line.sentence = sentence;
     lines.set(sentence.id, line);
-    return line.paragraph;
+    rows.push(line.paragraph);
+    end = sentence.end;
   });
-  $('sentences').replaceChildren(...rows);
-  $('clause-count').textContent = '共 ' + rows.length + ' 句';
+  appendGap(state.text.length);
+  reader.replaceChildren(...rows);
+  reader.scrollTop = 0;
+  const count = state.sentences.length;
+  $('clause-count').textContent = '共 ' + count + ' 句';
   $('text-count').textContent = state.text.length + ' / 2000';
-  $('empty-reader').hidden = rows.length > 0;
-  $('sentences').hidden = $('legend').hidden = !rows.length;
+  $('empty-reader').hidden = !!state.text.trim();
+  reader.hidden = !state.text.trim();
+  $('apply-text').disabled = $('legend').hidden = $('show-clauses').disabled = !count;
+  updateLayout();
   selectSentence(state.sentences[0]?.id);
+}
+
+function updateLayout() {
+  reader.classList.toggle('clause-list', !book.open && $('show-clauses').checked && !!state.sentences.length);
+}
+// The full text stays in one flow. CSS columns provide page breaks without
+// splitting a speech request or renumbering its UTF-16 positions.
+function showPage(index, remember = true) {
+  book.page = Math.min(book.count - 1, Math.max(0, index));
+  reader.scrollLeft = book.page * book.stride;
+  if (remember) book.anchor = book.offsets[book.page] ?? book.anchor;
+  $('page-counter').textContent = (book.page + 1) + ' / ' + book.count;
+  $('page-back').disabled = book.page === 0;
+  $('page-next').disabled = book.page === book.count - 1;
+  for (const line of lines.values()) {
+    line.paragraph.tabIndex = !book.open || (line.firstPage <= book.page && line.lastPage >= book.page) ? 0 : -1;
+  }
+}
+function measurePages() {
+  if (!book.open || book.queued) return;
+  book.queued = true;
+  requestAnimationFrame(() => {
+    book.queued = false;
+    if (!book.open || !reader.clientWidth) return;
+    reader.scrollLeft = reader.scrollTop = 0;
+    const box = reader.getBoundingClientRect();
+    const gap = parseFloat(getComputedStyle(reader).columnGap) || 0;
+    book.stride = box.width + gap;
+    book.count = Math.max(1, Math.round((reader.scrollWidth + gap) / book.stride));
+    book.offsets = [];
+    let target = 0;
+    for (const line of lines.values()) {
+      for (const letter of line.letters) {
+        const rect = letter.span.getBoundingClientRect();
+        const page = Math.max(0, Math.floor((rect.left - box.left + gap / 2) / book.stride));
+        letter.page = page;
+        const offset = line.sentence.start + letter.start;
+        book.offsets[page] ??= offset;
+        if (offset <= book.anchor) target = page;
+      }
+      line.firstPage = line.letters[0].page;
+      line.lastPage = line.letters.at(-1).page;
+    }
+    showPage(target, false);
+  });
+}
+function turnPage(delta) {
+  const next = book.page + delta;
+  if (!book.open || next < 0 || next >= book.count) return;
+  if (state.active) { cancelActive('page-turn'); status('已停止朗讀。'); }
+  showPage(next);
+}
+function followCharacter(letter) {
+  if (Number.isInteger(letter.page) && letter.page !== book.page) showPage(letter.page);
+}
+function setReaderOpen(open) {
+  if (book.open === open || (open && !state.sentences.length)) return;
+  cancelActive('reading-mode');
+  // A child in reading mode always uses a specified local voice.
+  if (open) {
+    resetConsent();
+    book.returnY = window.scrollY || 0;
+    book.previewTop = reader.scrollTop || 0;
+    state.lastPreview = null;
+  }
+  book.open = open;
+  document.documentElement.classList.toggle('reading-mode', open);
+  updateLayout();
+  renderMethods();
+  if (open) {
+    status(chosenVoice() ? '點任何字，聽它所在的小句。' : '請返回選擇可用的本機聲線。', chosenVoice() ? '' : 'error');
+    $('exit-reading').focus?.({ preventScroll: true });
+    measurePages();
+  } else {
+    for (const line of lines.values()) line.paragraph.tabIndex = 0;
+    reader.scrollLeft = 0;
+    reader.scrollTop = book.previewTop;
+    $('apply-text').focus?.({ preventScroll: true });
+    window.scrollTo?.(0, book.returnY);
+    status('可繼續編輯課文或點字試聽。');
+  }
 }
 
 function status(message, kind = '') {
   $('speech-status').textContent = message; $('speech-dot').className = 'speech-dot ' + kind;
   $('reading-status').textContent = message;
+  $('reading-status').classList.toggle('problem', kind === 'error');
 }
 function clearHighlight() {
   for (const element of highlighted) element.classList.remove('reported', 'partial');
@@ -252,6 +382,7 @@ function renderBoundary(sentenceId, range) {
   const line = lines.get(sentenceId);
   if (!range.valid || !line) return;
   const first = line.byOffset[range.start];
+  if (book.open) followCharacter(line.letters[first]);
   clearHighlight();
   if (!range.knownLength) {
     cursor = line.letters[first].span; cursor.classList.add('cursor'); return;
@@ -351,6 +482,7 @@ function speak(sentence, method, preview) {
   }
   utterance.onend = (event) => finish(event);
   utterance.onerror = (event) => finish(event, event.error || 'unknown');
+  if (book.open) followCharacter(lines.get(sentence.id).letters[0]);
   showSpeaking(sentence.id);
   status(METHODS[method] + ' · 等待裝置開始朗讀…', 'active');
   renderMethods();
@@ -425,7 +557,8 @@ function setLanguage(language) {
   state.language = language;
   state.lastPreview = null;
   renderControls(); renderVoiceSelect(); persist();
-  status('已選擇' + languageNames[language] + '，' + (selectedSentence() ? '請點一句試聽。' : '請先輸入課文。'));
+  if (book.open && !chosenVoice()) status('未找到本機' + languageNames[language] + '聲線，請返回檢查聲線。', 'error');
+  else status('已選擇' + languageNames[language] + '，' + (selectedSentence() ? '請點一句試聽。' : '請先輸入課文。'));
 }
 function applyText() {
   if (composing) return;
@@ -433,6 +566,7 @@ function applyText() {
   if (text === state.text) return;
   cancelActive('text-change');
   state.text = text;
+  book.anchor = 0;
   if (!text.trim()) resetConsent();
   renderSentences();
   $('custom-message').textContent = storageError || (text.length === 2000 ? '已達 2000 字上限，請檢查文章結尾。' : '輸入時不會自動朗讀。');
@@ -448,7 +582,7 @@ function resetConsent() {
 }
 
 function updateNetwork() {
-  $('network-status').textContent = navigator.onLine ? '裝置顯示已連線' : '裝置顯示離線'; $('network-status').classList.toggle('offline', !navigator.onLine);
+  $('network-status').textContent = navigator.onLine ? '裝置顯示已連線' : '離線使用中'; $('network-status').classList.toggle('offline', !navigator.onLine);
   $('display-mode').textContent = displayMode() === 'standalone' ? '主畫面 Web App' : '瀏覽器分頁';
 }
 function waitForActivation(worker) {
@@ -474,7 +608,7 @@ async function setupOffline() {
     const registration = await navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' });
     const worker = await waitForActivation(registration.installing || registration.waiting || registration.active);
     const result = await queryOffline(worker); state.offline.version = result.version;
-    state.offline.ready = true; state.offline.controlled = Boolean(navigator.serviceWorker.controller); state.offline.message = '離線程式已準備好。請斷網試讀本機語音。';
+    state.offline.ready = true; state.offline.controlled = Boolean(navigator.serviceWorker.controller); state.offline.message = '網頁已儲存在本機，離線時也能打開及使用本機聲線。';
   } catch (error) { state.offline.message = `未能準備離線程式（${error.message}），請連網重新開啟。`; }
   $('offline-status').textContent = state.offline.message;
 }
@@ -500,7 +634,7 @@ $('voice-select').addEventListener('change', () => {
   state.lastPreview = null;
   const voice = chosenVoice();
   if (voice) state.preferredVoices[state.language] = voiceKey(voice);
-  renderMethods(); persist(); status('已更新聲線，請點選短句試聽。');
+  showVoiceLabel(); renderMethods(); persist(); status('已更新聲線，請點選短句試聽。');
 });
 $('rate').addEventListener('input', () => {
   cancelActive('rate-change');
@@ -511,7 +645,7 @@ $('rate').addEventListener('input', () => {
 });
 for (const [id, delta] of [['font-down', -2], ['font-up', 2]]) $(id).addEventListener('click', () => {
   state.fontSize = Math.max(23, Math.min(43, state.fontSize + delta));
-  renderControls(); schedulePersist();
+  renderControls(); measurePages(); schedulePersist();
 });
 for (const id of ['stop', 'stop-reading']) $(id).addEventListener('click', () => {
   cancelActive(); status('已停止。可點任何一句重新開始。'); persist();
@@ -540,8 +674,24 @@ input.addEventListener('change', () => { applyText(); persist(); });
 $('apply-text').addEventListener('click', () => {
   input.blur?.();
   applyText(); persist();
-  $('custom-message').textContent = storageError || (state.sentences.length ? '已在本機保存，可在下方點字試讀。' : '請先輸入課文。');
+  setReaderOpen(true);
 });
+$('exit-reading').addEventListener('click', () => setReaderOpen(false));
+$('show-clauses').addEventListener('change', updateLayout);
+$('reader-language').addEventListener('click', () => setLanguage(state.language === 'yue' ? 'cmn' : 'yue'));
+$('page-back').addEventListener('click', () => turnPage(-1));
+$('page-next').addEventListener('click', () => turnPage(1));
+window.addEventListener('keydown', (event) => {
+  if (!book.open || event.altKey || event.metaKey || event.ctrlKey) return;
+  if (event.key === 'Escape') setReaderOpen(false);
+  else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault();
+    turnPage(event.key === 'ArrowRight' ? 1 : -1);
+  }
+});
+window.addEventListener('resize', measurePages);
+if (window.ResizeObserver) new ResizeObserver(measurePages).observe(reader);
+document.fonts?.ready.then(measurePages);
 $('diagnostics').addEventListener('toggle', renderResults);
 $('details-results').addEventListener('toggle', renderResults);
 $('run-select').addEventListener('change', () => { state.selectedRunId = $('run-select').value; fillObservation(); renderResults(); });
@@ -550,10 +700,23 @@ for (const id of ['heard-language', 'sync-result', 'sentence-stop']) $(id).addEv
 $('observation-note').addEventListener('input', () => saveObservation(true));
 $('export-report').addEventListener('click', exportReport);
 for (const [id, field] of [['device-model', 'model'], ['os-version', 'osVersion']]) { $(id).value = state.device[field] || ''; $(id).addEventListener('input', () => { state.device[field] = $(id).value.slice(0, 120); schedulePersist(); }); }
-$('sentences').addEventListener('pointerdown', (event) => { suppressNextClick = false; pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false }; });
-$('sentences').addEventListener('pointermove', (event) => { if (pointer?.id === event.pointerId && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 12) pointer.moved = true; });
-$('sentences').addEventListener('pointerup', (event) => { if (pointer?.id === event.pointerId) suppressNextClick = pointer.moved || Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 12; pointer = null; });
-$('sentences').addEventListener('pointercancel', () => { pointer = null; suppressNextClick = true; });
+reader.addEventListener('pointerdown', (event) => {
+  if (event.isPrimary === false) { pointer = null; suppressNextClick = true; return; }
+  suppressNextClick = false;
+  pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+});
+reader.addEventListener('pointermove', (event) => {
+  if (pointer?.id === event.pointerId && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 12) pointer.moved = true;
+});
+reader.addEventListener('pointerup', (event) => {
+  if (!pointer || pointer.id !== event.pointerId) return;
+  const dx = event.clientX - pointer.x;
+  const dy = event.clientY - pointer.y;
+  suppressNextClick = pointer.moved || Math.hypot(dx, dy) > 12;
+  pointer = null;
+  if (book.open && Math.abs(dx) > 42 && Math.abs(dx) > 1.4 * Math.abs(dy)) turnPage(dx < 0 ? 1 : -1);
+});
+reader.addEventListener('pointercancel', () => { pointer = null; suppressNextClick = true; });
 window.addEventListener('online', updateNetwork); window.addEventListener('offline', updateNetwork);
 window.addEventListener('pagehide', () => {
   cancelActive('page-hide'); resetConsent(); renderMethods(); persist();
@@ -561,6 +724,7 @@ window.addEventListener('pagehide', () => {
 navigator.serviceWorker?.addEventListener('controllerchange', () => { state.offline.controlled = Boolean(navigator.serviceWorker.controller); });
 
 resetConsent();
+$('show-clauses').checked = false;
 input.value = state.text;
 renderControls(); renderSentences(); updateNetwork(); state.selectedRunId = state.runs.at(-1)?.id || null; renderRunSelect(); fillObservation(); renderResults();
 $('environment-info').textContent = '此頁不會用瀏覽器字串推斷完整系統版本。請手動填寫；報告另附瀏覽器、螢幕及開啟方式。';

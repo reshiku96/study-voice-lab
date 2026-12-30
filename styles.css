@@ -90,7 +90,10 @@ textarea::placeholder, input::placeholder { color: #78827c; opacity: 1; }
 #clause-count { color: var(--green); background: var(--wash); padding: 3px 9px; border-radius: 8px; }
 .font-controls { display: flex; align-items: center; gap: 7px; margin-left: auto; }
 .font-controls button:not(.stop-button) { min-width: 44px; padding: 0 9px; font-size: 15px; }
-.reading-hint { margin-top: 8px; }
+.preview-layout { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
+.check-clauses { display: flex; gap: 7px; flex-shrink: 0; align-items: center; color: var(--green); cursor: pointer; min-height: 44px; margin-left: auto; }
+#show-clauses { width: 19px; height: 19px; margin: 0; accent-color: var(--green); }
+#apply-text:disabled { background: #e9ede7; color: #64776f; }
 .empty-reader {
   display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 9px;
   flex: 1; min-height: 218px; margin-top: 18px; padding: 22px 12px; text-align: center;
@@ -101,26 +104,39 @@ textarea::placeholder, input::placeholder { color: #78827c; opacity: 1; }
 .empty-reader span { font-size: 14px; color: var(--muted); line-height: 1.6; }
 .sentences:empty { display: none; }
 .sentences {
+  color: #1d3431; font: 400 var(--reader-size)/1.94 var(--book); letter-spacing: .045em;
+  white-space: pre-wrap; overflow-wrap: anywhere; line-break: strict; tab-size: 2;
+  text-align: start; touch-action: pan-y pinch-zoom; -webkit-user-select: none; user-select: none;
+}
+.sentence { border-radius: .18em; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.sentences:not(.clause-list) .sentence.speaking { background: #e2f0df; }
+.clause-list .text-gap { display: none; }
+.reader-only { display: none; }
+.voice-tips > summary { padding: 11px 0 3px; font-size: 13px; color: var(--green); }
+.controls-panel .voice-tips[open] > summary { border: none; margin-bottom: 5px; }
+.voice-tips[open] { padding: 0 0 5px; }
+.voice-tips p { color: var(--muted); font-size: 13px; line-height: 1.7; }
+.sentences {
   margin: 15px -5px 0; padding: 5px; max-height: clamp(310px, 56vh, 700px);
   overflow: auto; scroll-padding: 12px; scrollbar-color: #c0d2c4 transparent;
 }
-.sentence {
+.clause-list .sentence {
   position: relative; display: block; min-width: 0; width: 100%; min-height: 52px; padding: 7px 11px 7px 52px;
   margin: 0; border: 1px solid transparent; border-radius: 12px; background: transparent;
   font-family: var(--book); font-size: var(--reader-size); font-weight: 400; letter-spacing: .055em;
   text-align: left; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere;
   touch-action: pan-y pinch-zoom; -webkit-user-select: none; user-select: none;
 }
-.sentence + .sentence { margin-top: 5px; }
-.sentence[data-number]::before {
+.clause-list .sentence { margin-bottom: 5px; }
+.clause-list .sentence[data-number]::before {
   content: attr(data-number); position: absolute; left: 9px; top: calc(.875 * var(--reader-size) - 6px);
   width: 32px; line-height: 26px; text-align: center; border-radius: 8px;
   font: 600 13px/26px -apple-system, BlinkMacSystemFont, sans-serif; font-variant-numeric: tabular-nums;
   letter-spacing: 0; color: #687a6f; background: #f0f2ec;
 }
-.sentence.selected { background: #f0f6ee; border-color: #b7d1bf; }
-.sentence.selected::before, .sentence.speaking::before { color: white; background: var(--green); }
-.sentence.speaking { background: #e4f0e6; border-color: #83ad95; box-shadow: inset 4px 0 var(--green); }
+.clause-list .sentence.selected { background: #f0f6ee; border-color: #b7d1bf; }
+.clause-list .sentence.selected::before, .clause-list .sentence.speaking::before { color: white; background: var(--green); }
+.clause-list .sentence.speaking { background: #e4f0e6; border-color: #83ad95; box-shadow: inset 4px 0 var(--green); }
 .character { border-radius: .13em; padding: .08em 0; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .character.reported { background: var(--highlight); color: #3d3216; }
 .character.cursor { outline: 2px dashed #ae6119; outline-offset: 1px; background: #fff9ed; }
@@ -201,7 +217,7 @@ tr:last-child td { border-bottom: 0; }
 footer { border-top: 1px solid var(--line); padding: 20px 2px 26px; }
 
 @media (hover: hover) {
-  .sentence:not(.selected, .speaking):hover { background: #f5f6f0; }
+  .clause-list .sentence:not(.selected, .speaking):hover { background: #f5f6f0; }
   .text-button:enabled:hover { text-decoration: underline; text-underline-offset: 4px; }
   .font-controls button:enabled:not(.stop-button):hover, .method:enabled:hover, .heard-choices button:enabled:hover { border-color: var(--green); }
   #apply-text:enabled:hover, .language-switch button[aria-pressed=true]:hover { background: #195848; }
@@ -216,8 +232,8 @@ footer { border-top: 1px solid var(--line); padding: 20px 2px 26px; }
   .side-panel .panel { padding: 16px; }
   .methods { gap: 6px; }
   .method { font-size: 12px; }
-  .sentence { padding-left: 44px; padding-right: 7px; letter-spacing: .035em; }
-  .sentence[data-number]::before { left: 6px; width: 30px; font-size: 12px; }
+  .clause-list .sentence { padding-left: 44px; padding-right: 7px; letter-spacing: .035em; }
+  .clause-list .sentence[data-number]::before { left: 6px; width: 30px; font-size: 12px; }
   .font-controls { gap: 5px; }
   .stop-button { padding: 0 11px; }
   .entry-actions { margin-bottom: 16px; }
@@ -269,4 +285,50 @@ footer { border-top: 1px solid var(--line); padding: 20px 2px 26px; }
 }
 @media (prefers-reduced-motion: reduce) {
   button:enabled:active, .sentence:active { transform: none; }
+}
+
+/* The reading page reuses the same characters as the preview. */
+.reading-mode, .reading-mode body { overflow: hidden; background: var(--paper); }
+.reading-mode :is(.editor, .site-header, .side-panel, .preview-layout, .legend, .offline-info, footer, #reading-title,
+  .results-panel, .technical-panel, #support-warning, #reading-status:not(.problem)) { display: none; }
+.reading-mode .app-shell { padding: 0; max-width: none; }
+.reading-mode .workspace { display: block; }
+.reading-mode .writing-panel {
+  width: 100%; max-width: 1100px; margin: 0 auto; height: 100vh; height: 100dvh; min-height: 0;
+  border: 0; border-radius: 0; box-shadow: none;
+  padding: max(10px, env(safe-area-inset-top)) max(5vw, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(5vw, env(safe-area-inset-left));
+}
+.reading-mode .reader-only { display: flex; align-items: center; }
+.reading-mode .reading-header { flex: none; border: 0; padding: 4px 0 14px; border-bottom: 1px solid var(--line); flex-wrap: nowrap; }
+.reading-mode #exit-reading { font-size: 17px; gap: 2px; padding: 0; white-space: nowrap; }
+.reading-mode #reader-language { color: var(--green); border-color: #b8d6c4; background: #e5f1e7; gap: 9px; white-space: nowrap; }
+#reader-language::after { content: '⇄'; font-size: 17px; }
+.reading-mode .sentences {
+  flex: 1 1 0; width: 100%; min-height: 0; max-height: none; margin: clamp(10px,3.5vh,38px) 0; padding: 0;
+  column-count: 1; column-gap: 60px; column-fill: auto; overflow: hidden; orphans: 1; widows: 1;
+  font-size: var(--reader-size); line-height: 1.98; letter-spacing: .065em;
+  touch-action: pan-y pinch-zoom; scroll-behavior: auto;
+}
+.reading-mode .pagination { flex: none; justify-content: space-between; padding: 10px 0 2px; border-top: 1px solid var(--line); }
+.pagination button { min-width: 92px; color: var(--green); font-weight: 600; background: #edf4eb; font-size: 16px; padding: 0 14px; }
+.pagination button:disabled { background: none; color: #929d93; }
+#page-counter { color: #5d7767; font-size: 15px; font-variant-numeric: tabular-nums; letter-spacing: .08em; }
+.reading-mode #reading-status.problem { color: #9b381d; padding: 6px; margin-top: 0; text-align: center; }
+@media (max-width: 540px) {
+  .reading-mode .reading-header { padding: 2px 0 10px; gap: 4px; }
+  .reading-mode #exit-reading { font-size: 15px; }
+  .reading-mode .font-controls { gap: 4px; }
+  .reading-mode .font-controls button { padding: 0 7px; }
+  .reading-mode #reader-language { font-size: 14px; gap: 3px; }
+  .reading-mode .sentences { letter-spacing: .035em; line-height: 1.85; }
+}
+@media (max-width: 370px) {
+  .reading-mode .writing-panel { padding-left: 10px; padding-right: 10px; }
+  .reading-mode #reader-language::after { display: none; }
+  .reading-mode #exit-reading svg { display: none; }
+  .reading-mode #exit-reading { min-width: 44px; }
+}
+@media (max-height: 510px) {
+  .reading-mode .reading-header, .reading-mode .pagination { padding: 0; border: 0; }
+  .reading-mode .sentences { margin: 7px 0; line-height: 1.75; }
 }

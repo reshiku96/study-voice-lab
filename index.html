@@ -10,13 +10,13 @@
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./styles.css">
-  <title>點讀實驗室 · 粵普試聽 v2</title>
+  <title>點讀實驗室 · 課文閱讀 v3</title>
   <script type="module" src="./app.js"></script>
 </head>
 <body>
   <div class="app-shell">
     <header class="site-header">
-      <a class="brand" href="./" aria-label="點讀實驗室首頁"><img src="./icon.svg" width="38" height="38" alt="">點讀實驗室<span class="version">v2</span></a>
+      <a class="brand" href="./" aria-label="點讀實驗室首頁"><img src="./icon.svg" width="38" height="38" alt="">點讀實驗室<span class="version">v3</span></a>
       <div class="network"><span id="display-mode"></span><span id="network-status" class="status-pill">檢查連線中</span></div>
     </header>
     <main>
@@ -24,21 +24,32 @@
       <div id="support-warning" class="notice warning" role="alert" hidden></div>
       <div class="workspace">
         <section class="writing-panel panel" aria-labelledby="page-title">
+          <div class="editor">
           <div class="section-heading"><h1 id="page-title"><label for="custom-text">輸入你的課文</label></h1><span id="text-count" class="count"></span></div>
-          <textarea id="custom-text" rows="4" maxlength="2000" spellcheck="false" placeholder="在這裡打字或貼上文章，下面會自動分句。" aria-describedby="custom-message"></textarea>
+          <textarea id="custom-text" rows="4" maxlength="2000" spellcheck="false" placeholder="在這裡打字或貼上文章，保留原來的段落。" aria-describedby="custom-message"></textarea>
           <div class="entry-actions">
             <span id="custom-message" class="field-note" role="status">輸入時不會自動朗讀。</span>
-            <button id="apply-text" class="secondary-button" type="button">完成輸入</button>
+            <button id="apply-text" class="secondary-button" type="button" disabled>開始閱讀</button>
+          </div>
           </div>
           <div class="reading-header">
-            <h2 id="reading-title">點字讀短句 <span class="count" id="clause-count" aria-live="polite"></span></h2>
-            <div class="font-controls"><button id="stop-reading" class="stop-button" type="button" disabled>■ 停止</button><button id="font-down" type="button" aria-label="縮小課文字體">字−</button><button id="font-up" type="button" aria-label="放大課文字體">字＋</button></div>
+            <button id="exit-reading" class="reader-only text-button" type="button"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14 5-7 7 7 7"/></svg>返回</button>
+            <h2 id="reading-title">課文預覽 <span class="count" id="clause-count" aria-live="polite"></span></h2>
+            <div class="font-controls"><button class="reader-only" id="reader-language" type="button">廣東話</button><button id="stop-reading" class="stop-button" type="button" disabled>■ 停止</button><button id="font-down" type="button" aria-label="縮小課文字體">字−</button><button id="font-up" type="button" aria-label="放大課文字體">字＋</button></div>
           </div>
-          <p class="reading-hint" id="reading-hint"></p>
-          <div id="sentences" class="sentences" aria-label="已分句的課文"></div>
+          <div class="preview-layout">
+            <p class="reading-hint" id="reading-hint"></p>
+            <label class="check-clauses"><input type="checkbox" id="show-clauses" autocomplete="off">檢查分句</label>
+          </div>
+          <div id="sentences" class="sentences" role="group" aria-label="點字朗讀課文"></div>
+          <nav class="reader-only pagination" aria-label="課文翻頁">
+            <button type="button" id="page-back" disabled>‹ 上一頁</button>
+            <span id="page-counter" aria-live="polite"></span>
+            <button type="button" id="page-next" disabled>下一頁 ›</button>
+          </nav>
           <div id="empty-reader" class="empty-reader">
             <svg viewBox="0 0 80 56" width="72" height="50" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M40 15Q29 6 7 10v35q19-4 33 4 14-8 33-4V10q-22-4-33 5v34"/><path d="M16 19q8-1 16 2m-16 6q8-1 16 2m-16 6q6-1 11 1m21-15q8-3 16-2m-16 10q8-3 16-2m-16 10q5-2 11-2"/></svg>
-            <strong>短句會在這裡逐行顯示</strong><span>逗號、冒號和分號都會分句。</span>
+            <strong>在這裡點字，聽一句</strong><span>課文會保留原來的段落和換行。</span>
           </div>
           <p id="reading-status" class="field-note" role="status"></p>
           <div class="legend" id="legend"><span><i class="legend-range"></i>系統回報的文字範圍</span><span><i class="legend-cursor"></i>只回報起點</span></div>
@@ -50,6 +61,7 @@
           <label for="voice-select">iPad／裝置的本機聲線</label>
           <select id="voice-select" aria-describedby="voice-help"><option value="">正在取得聲線…</option></select>
           <p id="voice-help" class="field-note"></p>
+          <details class="voice-tips"><summary>選了普通話，仍然聽到廣東話？</summary><p>可試將 iPad「設定」裡「輔助使用」的朗讀預設語言改為國語，再回來切換廣東話和普通話。這會影響 iPad 其他朗讀功能。</p></details>
           <button id="refresh-voices" type="button" class="text-button">↻ 重新取得聲線</button>
           <p id="refresh-status" class="field-note" role="status" aria-live="polite"></p>
           <div class="control-divider"></div>
@@ -96,9 +108,9 @@
         <h3>本次位置事件</h3><div class="table-wrap"><table><thead><tr><th>事件</th><th>時間（秒）</th><th>起點</th><th>長度</th><th>系統範圍</th></tr></thead><tbody id="event-table"><tr><td colspan="5">尚無朗讀紀錄</td></tr></tbody></table></div>
         <h3>瀏覽器實際提供的聲線</h3><p id="voice-count" class="field-note">尚未取得</p><div class="table-wrap"><table><thead><tr><th>聲線</th><th>語言</th><th>服務</th></tr></thead><tbody id="voice-table"></tbody></table></div>
       </div></details>
-      <div class="offline-info"><span id="offline-status">檢查離線準備狀態…</span><span>從 Safari 加入主畫面後，請再斷網試讀。</span></div>
+      <div class="offline-info"><span id="offline-status">檢查離線準備狀態…</span><span>首次開啟和取得更新需連網。</span></div>
     </main>
-    <footer>點讀實驗室 · 語音測試 v2<span>課文及測試紀錄會儲存在這部裝置。</span></footer>
+    <footer>點讀實驗室 · 閱讀預覽 v3<span>課文及測試紀錄會儲存在這部裝置。</span></footer>
   </div>
 </body>
 </html>
