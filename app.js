@@ -1,10 +1,16 @@
 import { splitSentences, graphemes, classifyVoice, getBoundaryRange, summarizeBoundaries } from './speech-utils.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
+
+const METHODS = { both: 'A', lang: 'B', voice: 'C', default: '預設' };
+const HEARD = { yue: '廣東話', cmn: '普通話', silent: '無聲', other: '其他' };
+const lines = new Map();
+const runTime = new Intl.DateTimeFormat('zh-HK', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const STORAGE_KEY = 'study-voice-lab-v1';
 const MAX_RUNS = 60;
 const MAX_EVENTS = 500;
-const SAMPLE_TEXT = [
+// Only used to migrate the placeholder saved automatically by v1.
+const LEGACY_PLACEHOLDER = [
   '早上，小晴打開窗戶，看見一隻小鳥停在樹枝上。',
   '我哋今日喺屋企睇書，遇到唔識嘅字就點一下。',
   '星期六下午3點，妹妹帶了2本書和一個Apple去公園。',
@@ -18,21 +24,22 @@ const emptyObservation = () => ({ heardLanguage: 'unobserved', synchronization: 
 let storageError = '';
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {}; }
-catch { storageError = '未能讀取之前的紀錄，本次仍可測試；請完成後匯出。'; }
+catch { storageError = '未能讀取之前的紀錄，本次仍可測試。'; }
 const state = {
   language: saved.language === 'cmn' ? 'cmn' : 'yue',
   rate: [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1].includes(saved.rate) ? saved.rate : 0.8,
   fontSize: Number.isFinite(saved.fontSize) ? Math.max(23, Math.min(43, saved.fontSize)) : 29,
   preferredVoices: saved.preferredVoices || {},
-  text: typeof saved.text === 'string' && saved.text.trim() ? saved.text.slice(0, 2000) : SAMPLE_TEXT,
+  text: typeof saved.text === 'string' && (saved.appVersion || saved.text !== LEGACY_PLACEHOLDER) ? saved.text.slice(0, 2000) : '',
   device: saved.device || { model: '', osVersion: '' },
   runs: Array.isArray(saved.runs) ? saved.runs.slice(-MAX_RUNS) : [],
   voiceSnapshots: Array.isArray(saved.voiceSnapshots) ? saved.voiceSnapshots.slice(-15) : [],
-  voices: [], sentences: [], active: null, selectedRunId: null,
+  selectedId: null, method: 'both', lastPreview: null, voices: [], sentences: [], active: null, selectedRunId: null,
   offline: { ready: false, controlled: false, message: '尚未檢查' },
 };
 let persistTimer;
-let framePending = false;
+let refreshNumber = 0;
+let composing = false;
 let highlighted = [];
 let cursor = null;
 let pointer = null;
@@ -42,13 +49,14 @@ function persist() {
   clearTimeout(persistTimer);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      language: state.language, rate: state.rate, fontSize: state.fontSize,
+      appVersion: VERSION, language: state.language, rate: state.rate, fontSize: state.fontSize,
       preferredVoices: state.preferredVoices, text: state.text, device: state.device,
       runs: state.runs, voiceSnapshots: state.voiceSnapshots,
     }));
     storageError = '';
-  } catch { storageError = '裝置未能保存紀錄（可能空間不足或儲存被限制）。請匯出本次報告。'; }
-  $('storage-status').textContent = storageError || `紀錄保存在這個開啟方式的本機儲存，最多保留最近 ${MAX_RUNS} 次朗讀；重要結果請匯出。`;
+  } catch { storageError = '未能在本機保存，離開前請先複製課文。'; }
+  if (storageError) $('custom-message').textContent = storageError;
+  $('storage-status').textContent = storageError || `紀錄保存在這個開啟方式的本機儲存，最多保留最近 ${MAX_RUNS} 次朗讀。`;
 }
 function schedulePersist() { clearTimeout(persistTimer); persistTimer = setTimeout(persist, 300); }
 function voiceKey(voice) { return JSON.stringify([voice.voiceURI, voice.name, voice.lang, voice.localService]); }
@@ -64,35 +72,99 @@ function chosenVoice() {
   const key = $('voice-select').value;
   return state.voices.find((voice) => voiceKey(voice) === key && voice.localService === true && classifyVoice(voice) === state.language);
 }
+function localChoices(language) {
+  return state.voices.filter((v) => v.localService === true && classifyVoice(v) === language);
+}
 function refreshVoices(reason = 'manual') {
   if (!supported) return;
-  state.voices = synth.getVoices();
+  const before = new Set(state.voices.map(voiceKey));
+  const previous = chosenVoice();
+  try { state.voices = synth.getVoices(); }
+  catch { $('refresh-status').textContent = '未能取得聲線，請重開此頁再試。'; return; }
+  const next = new Set(state.voices.map(voiceKey));
+  const added = [...next].filter((key) => !before.has(key)).length;
+  const removed = [...before].filter((key) => !next.has(key)).length;
+  const totals = '本機廣東話 ' + localChoices('yue').length + ' 個，普通話 ' + localChoices('cmn').length + ' 個。';
+  if (reason === 'manual') {
+    const changes = added || removed ? '新增 ' + added + ' 個，移除 ' + removed + ' 個。' : '清單沒有變化。';
+    $('refresh-status').textContent = '已更新第 ' + (++refreshNumber) + ' 次。' + changes + totals;
+  } else if (reason === 'initial' || added || removed) {
+    $('refresh-status').textContent = totals;
+  }
   state.voiceSnapshots.push({ ...context(), reason, voices: state.voices.map(voiceData) });
   state.voiceSnapshots = state.voiceSnapshots.slice(-15);
   renderVoiceSelect(); renderVoiceTable(); schedulePersist();
+  if (previous && voiceKey(previous) !== $('voice-select').value) {
+    cancelActive('voice-unavailable'); state.lastPreview = null; renderMethods();
+    status('可用的聲線已更改，請確認選擇後再試聽。');
+  }
 }
 function renderVoiceSelect() {
-  const candidates = state.voices.filter((voice) => voice.localService === true && classifyVoice(voice) === state.language);
+  const candidates = localChoices(state.language);
   const select = $('voice-select'); select.replaceChildren();
   for (const voice of candidates) {
-    const option = document.createElement('option'); option.value = voiceKey(voice); option.textContent = `${voice.name} · ${voice.lang}`; select.append(option);
+    const option = document.createElement('option'); option.value = voiceKey(voice);
+    option.textContent = voice.name + ' · ' + voice.lang + (voice.default ? '（瀏覽器預設）' : '');
+    select.append(option);
   }
-  const preferred = state.preferredVoices[state.language];
-  if (candidates.some((voice) => voiceKey(voice) === preferred)) select.value = preferred;
-  if (!candidates.length) { const option = document.createElement('option'); option.value = ''; option.textContent = `未找到本機${languageNames[state.language]}聲線`; select.append(option); }
-  select.disabled = !candidates.length;
-  const selected = chosenVoice();
-  if (selected) state.preferredVoices[state.language] = voiceKey(selected);
+  const preferred = candidates.find((v) => voiceKey(v) === state.preferredVoices[state.language]);
+  const primary = state.language === 'cmn' && candidates.find((v) => /[-_]cn$/i.test(v.lang));
+  const selected = preferred || primary || candidates.find((v) => v.default) || candidates[0];
+  if (selected) select.value = voiceKey(selected);
+  else {
+    const option = document.createElement('option'); option.value = '';
+    option.textContent = '未找到本機' + languageNames[state.language] + '聲線'; select.append(option);
+  }
+  select.disabled = !selected;
   $('voice-help').textContent = selected
-    ? `本機聲線 · ${selected.lang}${selected.lang.toLowerCase() === 'zh' ? '（語言標記未細分，請實際聽辨）' : ''}。離線可用與否仍需斷網試讀。`
-    : '請先在 iPad 設定下載聲音，再按「重新取得聲線」。系統已下載，不代表 Safari 一定會提供；本頁不會改用雲端。';
+    ? '選單只列出瀏覽器提供的本機聲線，無法確認是否為增強版。'
+    : '請先下載聲音，再重新取得聲線。瀏覽器可能未提供已下載的聲音。';
+  renderMethods();
+}
+function autoAllowed() { return $('allow-auto').checked === true; }
+function needsConsent(method) { return method === 'lang' || method === 'default'; }
+function selectedSentence() { return lines.get(state.selectedId)?.sentence; }
+function renderMethods() {
+  const voice = chosenVoice();
+  const sentence = selectedSentence();
+  const key = voice && voiceKey(voice);
+  const scores = [];
+  for (const method of ['both', 'lang', 'voice']) {
+    const button = $('test-' + method);
+    button.disabled = !voice || !sentence || (needsConsent(method) && !autoAllowed());
+    button.setAttribute('aria-pressed', String(state.method === method && !button.disabled));
+    const result = voice && sentence && [...state.runs].reverse().find((run) =>
+      run.preview && run.method === method && run.selectionKey === key && run.text === sentence.text &&
+      run.rate === state.rate && HEARD[run.observation?.heardLanguage]);
+    scores.push(METHODS[method] + ' ' + (HEARD[result?.observation?.heardLanguage] || '—'));
+  }
+  $('test-default').disabled = !supported || !sentence || !autoAllowed();
+  const latest = state.lastPreview;
+  $('heard-prompt').textContent = latest ? METHODS[latest.method] + ' 聽到甚麼？' : '你聽到甚麼？';
+  for (const answer of Object.keys(HEARD)) {
+    const button = $('heard-' + answer);
+    button.disabled = !latest;
+    button.setAttribute('aria-pressed', String(latest?.observation.heardLanguage === answer));
+  }
+  $('quick-summary').textContent = sentence && voice ? voice.name + ' · ' + scores.join('　') : '';
+  $('reading-hint').textContent = !sentence ? '' : !voice ? '可以先檢查分句，再選取本機聲線。' :
+    '點任何字，只讀該小句。' + (state.method === 'lang' ? 'B · ' + voice.lang + '（可能使用網絡）' : METHODS[state.method] + ' · ' + voice.name);
+}
+
+function markHeard(value) {
+  const run = state.lastPreview;
+  if (!run) return;
+  run.observation.heardLanguage = value;
+  run.observation.savedAt = new Date().toISOString();
+  if (run === selectedRun()) $('heard-language').value = value;
+  renderMethods(); persist();
 }
 function cell(row, text) { const td = document.createElement('td'); td.textContent = text; row.append(td); }
 function renderVoiceTable() {
   const body = $('voice-table'); body.replaceChildren();
   if (!state.voices.length) { const row = document.createElement('tr'); const td = document.createElement('td'); td.colSpan = 3; td.textContent = '瀏覽器尚未提供聲線；可稍候再重新取得。'; row.append(td); body.append(row); }
   for (const voice of state.voices) {
-    const row = document.createElement('tr'); cell(row, voice.name); cell(row, voice.lang); cell(row, voice.localService === true ? '本機' : '遠端／未確認（不使用）'); body.append(row);
+    const row = document.createElement('tr'); cell(row, voice.name); cell(row, voice.lang); cell(row, voice.localService === true ? '本機' : '遠端／未確認'); body.append(row);
   }
   const local = state.voices.filter((voice) => voice.localService === true).length;
   $('voice-count').textContent = `共 ${state.voices.length} 條聲線，${local} 條標示為本機。完整 URI 及每次清單快照會寫入匯出報告。`;
@@ -103,37 +175,96 @@ function renderControls() {
   document.documentElement.style.setProperty('--reader-size', `${state.fontSize}px`);
   $('font-down').disabled = state.fontSize <= 23; $('font-up').disabled = state.fontSize >= 43;
 }
-function renderSentences() {
-  state.sentences = splitSentences(state.text); const container = $('sentences'); container.replaceChildren();
-  state.sentences.forEach((sentence, index) => {
-    const row = document.createElement('div'); row.className = 'sentence-row';
-    const number = document.createElement('span'); number.className = 'sentence-number'; number.textContent = String(index + 1).padStart(2, '0'); number.setAttribute('aria-hidden', 'true');
-    const paragraph = document.createElement('p'); paragraph.className = 'sentence'; paragraph.dataset.sentence = sentence.id; paragraph.tabIndex = 0; paragraph.setAttribute('role', 'button'); paragraph.setAttribute('aria-label', `朗讀第 ${index + 1} 句：${sentence.text}`);
-    for (const character of graphemes(sentence.text)) {
-      const span = document.createElement('span'); span.className = 'character'; span.dataset.start = character.start; span.dataset.end = character.end; span.textContent = character.text; span.setAttribute('aria-hidden', 'true'); paragraph.append(span);
-    }
-    paragraph.addEventListener('click', () => { if (suppressNextClick) { suppressNextClick = false; return; } if (window.getSelection()?.toString()) return; speak(sentence); });
-    paragraph.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); speak(sentence); } });
-    row.append(number, paragraph); container.append(row);
+function registerLine(sentence, index) {
+  const paragraph = document.createElement('button');
+  paragraph.type = 'button';
+  paragraph.className = 'sentence';
+  paragraph.dataset.sentence = sentence.id;
+  paragraph.dataset.number = index + 1;
+  paragraph.setAttribute('aria-label', '朗讀第 ' + (index + 1) + ' 句，' + sentence.text);
+  const letters = [];
+  const byOffset = [];
+  for (const character of graphemes(sentence.text)) {
+    const span = document.createElement('span');
+    span.className = 'character';
+    span.dataset.start = character.start;
+    span.textContent = character.text;
+    span.setAttribute('aria-hidden', 'true');
+    paragraph.append(span);
+    for (let i = character.start; i < character.end; i++) byOffset[i] = letters.length;
+    letters.push({ ...character, span });
+  }
+  paragraph.addEventListener('click', (event) => {
+    if (suppressNextClick && event.detail !== 0) { suppressNextClick = false; return; }
+    if (window.getSelection()?.toString()) return;
+    selectSentence(sentence.id);
+    speak(selectedSentence(), state.method, false);
   });
-  $('custom-text').value = state.text;
+  return { paragraph, sentence, letters, byOffset };
 }
-function status(message, kind = '') { $('speech-status').textContent = message; $('speech-dot').className = `speech-dot ${kind}`; }
+function selectSentence(id) {
+  const old = lines.get(state.selectedId);
+  old?.paragraph.classList.remove('selected');
+  if (old) old.paragraph.setAttribute('aria-current', 'false');
+  const row = lines.get(id);
+  state.selectedId = row ? id : null;
+  row?.paragraph.classList.add('selected');
+  if (row) row.paragraph.setAttribute('aria-current', 'true');
+  $('preview-number').textContent = row ? '第 ' + row.paragraph.dataset.number + ' 句' : '試聽';
+  $('preview-text').textContent = row ? row.sentence.text : '輸入後，點選想比較的短句。';
+  state.lastPreview = null;
+  renderMethods();
+}
+function renderSentences() {
+  state.sentences = splitSentences(state.text);
+  const previous = new Map(lines);
+  lines.clear();
+  // Reuse unchanged rows while typing, including their cached UTF-16 positions.
+  const rows = state.sentences.map((sentence, index) => {
+    let line = previous.get(sentence.id);
+    if (line?.sentence.text !== sentence.text) line = registerLine(sentence, index);
+    else line.sentence = sentence;
+    lines.set(sentence.id, line);
+    return line.paragraph;
+  });
+  $('sentences').replaceChildren(...rows);
+  $('clause-count').textContent = '共 ' + rows.length + ' 句';
+  $('text-count').textContent = state.text.length + ' / 2000';
+  $('empty-reader').hidden = rows.length > 0;
+  $('sentences').hidden = $('legend').hidden = !rows.length;
+  selectSentence(state.sentences[0]?.id);
+}
+
+function status(message, kind = '') {
+  $('speech-status').textContent = message; $('speech-dot').className = 'speech-dot ' + kind;
+  $('reading-status').textContent = message;
+}
 function clearHighlight() {
-  for (const element of highlighted) element.classList.remove('reported', 'partial'); highlighted = []; cursor?.classList.remove('cursor'); cursor = null;
+  for (const element of highlighted) element.classList.remove('reported', 'partial');
+  highlighted = []; cursor?.classList.remove('cursor'); cursor = null;
 }
-function removeSpeaking() { clearHighlight(); document.querySelectorAll('.sentence.speaking').forEach((element) => element.classList.remove('speaking')); }
-function renderBoundary(sentenceId, text, event) {
-  clearHighlight(); const range = getBoundaryRange(text, event); if (!range.valid) return;
-  const paragraph = document.querySelector(`[data-sentence="${sentenceId}"]`);
-  for (const element of paragraph?.querySelectorAll('.character') || []) {
-    const start = Number(element.dataset.start); const end = Number(element.dataset.end);
-    if (range.knownLength && start < range.end && end > range.start) { element.classList.add(start >= range.start && end <= range.end ? 'reported' : 'partial'); highlighted.push(element); }
-    else if (!range.knownLength && start <= range.start && end > range.start) { element.classList.add('cursor'); cursor = element; }
+function showSpeaking(sentenceId) {
+  clearHighlight();
+  for (const [id, line] of lines) line.paragraph.classList.toggle('speaking', id === sentenceId);
+  $('stop-reading').disabled = $('stop').disabled = !sentenceId;
+}
+function renderBoundary(sentenceId, range) {
+  const line = lines.get(sentenceId);
+  if (!range.valid || !line) return;
+  const first = line.byOffset[range.start];
+  clearHighlight();
+  if (!range.knownLength) {
+    cursor = line.letters[first].span; cursor.classList.add('cursor'); return;
+  }
+  const last = line.byOffset[range.end - 1];
+  for (let i = first; i <= last; i++) {
+    const { span, start, end } = line.letters[i];
+    span.classList.add(start >= range.start && end <= range.end ? 'reported' : 'partial');
+    highlighted.push(span);
   }
 }
 function addEvent(run, type, event = {}, extra = {}) {
-  if (run.events.length >= MAX_EVENTS && type === 'boundary') { run.eventsTruncated = true; run.droppedBoundaryEvents = (run.droppedBoundaryEvents || 0) + 1; scheduleResults(); schedulePersist(); return; }
+  if (run.events.length >= MAX_EVENTS && type === 'boundary') { run.eventsTruncated = true; run.droppedBoundaryEvents = (run.droppedBoundaryEvents || 0) + 1; return; }
   const entry = {
     type, timestamp: new Date().toISOString(), wallElapsedMs: Math.round(performance.now() - run.clockStart),
     name: typeof event.name === 'string' ? event.name : null,
@@ -143,63 +274,109 @@ function addEvent(run, type, event = {}, extra = {}) {
   };
   if (entry.charLength === null) delete entry.charLength;
   if (type === 'boundary') {
-    const range = getBoundaryRange(run.text, entry); entry.reportedRange = range; entry.reportedText = range.valid && range.knownLength ? run.text.slice(range.start, range.end) : null;
-    entry.partialGrapheme = range.valid && range.knownLength && graphemes(run.text).some((character) => (character.start < range.start && character.end > range.start) || (character.start < range.end && character.end > range.end));
+    const range = extra.reportedRange; entry.reportedText = range.valid && range.knownLength ? run.text.slice(range.start, range.end) : null;
+    const { letters, byOffset } = lines.get(run.sentenceId);
+    entry.partialGrapheme = range.valid && range.knownLength && (
+      letters[byOffset[range.start]].start !== range.start || letters[byOffset[range.end - 1]].end !== range.end);
   }
-  run.events.push(entry); scheduleResults(); schedulePersist();
+  run.events.push(entry);
+  // Do not serialize the recording while processing individual speech boundaries.
+  if (type !== 'boundary') schedulePersist();
 }
 function cancelActive(reason = 'manual-stop') {
   const current = state.active; if (!current) return; state.active = null; clearTimeout(current.timer);
   current.run.status = 'cancelled'; current.run.endedAt = new Date().toISOString(); addEvent(current.run, 'cancel-request', {}, { reason });
-  synth.cancel(); removeSpeaking(); $('stop').disabled = true; renderRunSelect();
+  synth.cancel(); showSpeaking(null); renderRunSelect(); renderResults();
 }
-function speak(sentence) {
-  if (!supported) return;
+function speak(sentence, method, preview) {
+  if (!supported || !sentence || composing) return;
+  if (needsConsent(method) && !autoAllowed()) return;
   const voice = chosenVoice();
-  if (!voice) { status(`未找到可用的本機${languageNames[state.language]}聲線，請先設定及重新取得。`, 'error'); return; }
+  if (!voice && method !== 'default') {
+    status('未找到可用的本機' + languageNames[state.language] + '聲線，請先下載再重新取得。', 'error');
+    return;
+  }
   cancelActive('switch-sentence');
-  const run = {
-    id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    ...context(), sentenceId: sentence.id, text: sentence.text, language: state.language, voice: voiceData(voice),
-    rate: state.rate, status: 'requested', clockStart: performance.now(), events: [], observation: emptyObservation(), environment: environment(),
-  };
-  state.runs.push(run); state.runs = state.runs.slice(-MAX_RUNS); state.selectedRunId = run.id;
+  if (method !== 'default') state.method = method;
   const utterance = new SpeechSynthesisUtterance(sentence.text);
-  utterance.voice = voice; utterance.lang = voice.lang; utterance.rate = state.rate; utterance.pitch = 1; utterance.volume = 1;
-  const current = { run, utterance, timer: null }; state.active = current;
-  const isCurrent = () => state.active === current; addEvent(run, 'request');
+  const specifyVoice = method === 'both' || method === 'voice';
+  const specifyLanguage = method === 'both' || method === 'lang';
+  // Leave unspecified properties untouched so the browser can apply its defaults.
+  if (specifyVoice) utterance.voice = voice;
+  if (specifyLanguage) utterance.lang = voice.lang;
+  utterance.rate = state.rate;
+  const run = {
+    id: globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(16).slice(2),
+    ...context(), sentenceId: sentence.id, text: sentence.text, language: state.language,
+    method, preview, selectionKey: voice ? voiceKey(voice) : null,
+    voice: specifyVoice ? voiceData(voice) : null, requestedLang: specifyLanguage ? voice.lang : null,
+    rate: state.rate, status: 'requested', clockStart: performance.now(), events: [],
+    observation: emptyObservation(), environment: environment(),
+  };
+  state.runs.push(run);
+  state.runs = state.runs.slice(-MAX_RUNS);
+  state.selectedRunId = run.id;
+  state.lastPreview = preview ? run : null;
+  const current = { run, utterance, timer: null, summary: summarizeBoundaries(sentence.text, []) };
+  state.active = current;
+  const isCurrent = () => state.active === current;
+  addEvent(run, 'request');
   utterance.onstart = (event) => {
-    if (!isCurrent()) return; clearTimeout(current.timer); run.status = 'speaking'; addEvent(run, 'start', event); status(`正在用${languageNames[run.language]}讀這一句…`, 'active');
+    if (!isCurrent()) return;
+    clearTimeout(current.timer);
+    run.status = 'speaking';
+    addEvent(run, 'start', event);
+    status(METHODS[method] + ' · 正在朗讀第 ' + lines.get(sentence.id).paragraph.dataset.number + ' 句。', 'active');
   };
-  utterance.onboundary = (event) => { if (!isCurrent()) return; addEvent(run, 'boundary', event); renderBoundary(sentence.id, sentence.text, event); };
-  utterance.onend = (event) => {
-    if (!isCurrent()) return; clearTimeout(current.timer); addEvent(run, 'end', event); run.status = 'ended'; run.endedAt = new Date().toISOString(); state.active = null;
-    $('stop').disabled = true; removeSpeaking(); const count = run.events.filter((entry) => entry.type === 'boundary').length;
-    status(count ? '這一句讀完了。請判斷高亮是否真的跟聲，再保存觀察。' : '這一句已結束，但沒有位置回報。請記錄聽感；逐字高亮尚未通過。');
-    renderRunSelect(); renderResults(); persist();
+  utterance.onboundary = (event) => {
+    if (!isCurrent()) return;
+    const reportedRange = getBoundaryRange(sentence.text, event);
+    renderBoundary(sentence.id, reportedRange);
+    addEvent(run, 'boundary', event, { reportedRange });
+    const update = summarizeBoundaries(sentence.text, [event]);
+    for (const field of Object.keys(update)) current.summary[field] += update[field];
+    if (run === selectedRun()) renderMetrics(current.summary);
   };
-  utterance.onerror = (event) => {
-    if (!isCurrent()) return; clearTimeout(current.timer); addEvent(run, 'error', event, { error: event.error || 'unknown' });
-    run.status = 'error'; run.endedAt = new Date().toISOString(); state.active = null; $('stop').disabled = true; removeSpeaking();
-    status(`朗讀未成功：${event.error || 'unknown'}。請檢查聲線、音量及網絡狀態後再試。`, 'error'); renderRunSelect(); renderResults(); persist();
-  };
-  document.querySelector(`[data-sentence="${sentence.id}"]`)?.classList.add('speaking'); $('stop').disabled = false;
-  status('已送出朗讀要求，等待本機聲音開始…', 'active'); renderRunSelect(); fillObservation(); renderResults();
+  function finish(event, error) {
+    if (!isCurrent()) return;
+    clearTimeout(current.timer);
+    addEvent(run, error ? 'error' : 'end', event, error ? { error } : {});
+    run.status = error ? 'error' : 'ended';
+    run.endedAt = new Date().toISOString();
+    state.active = null;
+    showSpeaking(null);
+    if (error) status('朗讀未成功（' + error + '），請再選擇聲線試聽。', 'error');
+    else status(METHODS[method] + (current.summary.count ? ' · 已讀完這一句。' : ' · 朗讀結束，系統未回報高亮位置。'));
+    renderRunSelect(); renderResults(); schedulePersist();
+  }
+  utterance.onend = (event) => finish(event);
+  utterance.onerror = (event) => finish(event, event.error || 'unknown');
+  showSpeaking(sentence.id);
+  status(METHODS[method] + ' · 等待裝置開始朗讀…', 'active');
+  renderMethods();
   current.timer = setTimeout(() => {
-    if (isCurrent() && run.status === 'requested') { addEvent(run, 'start-timeout'); status('8 秒內未收到開始事件。若沒有聲音，請停止後重新選擇聲線再試。', 'error'); }
+    if (isCurrent() && run.status === 'requested') {
+      addEvent(run, 'start-timeout');
+      status('等了 8 秒仍未收到開始訊號，若沒有聲音，請停止再試。', 'error');
+    }
   }, 8000);
-  // Preserve Safari user activation: no timers or awaits before speak.
-  try { synth.speak(utterance); } catch (error) { utterance.onerror({ error: error.message || 'speak-threw' }); }
+  // Call speak directly inside the tap handler, before any asynchronous work.
+  try { synth.speak(utterance); }
+  catch (error) { finish({}, error.message || 'speak-threw'); }
+  renderRunSelect(); fillObservation(); renderResults();
 }
+
 function selectedRun() { return state.runs.find((run) => run.id === state.selectedRunId) || null; }
 function renderRunSelect() {
   const select = $('run-select'); select.replaceChildren();
   if (!state.runs.length) { const option = document.createElement('option'); option.value = ''; option.textContent = '尚無紀錄'; select.append(option); }
   for (const run of [...state.runs].reverse()) {
     const option = document.createElement('option'); option.value = run.id;
-    const time = new Date(run.timestamp).toLocaleTimeString('zh-HK', { hour12: false });
+    const time = runTime.format(new Date(run.timestamp));
     const statuses = { requested: '等待', speaking: '朗讀中', ended: '已結束', cancelled: '已中止', error: '出錯' };
-    option.textContent = `${time} · ${languageNames[run.language]} ${run.rate}× · ${statuses[run.status] || '未完成'} · ${run.text.slice(0, 12)}`; select.append(option);
+    const request = run.method === 'default' ? '瀏覽器預設' : [METHODS[run.method], languageNames[run.language], run.requestedLang || run.voice?.name].filter(Boolean).join(' · ');
+    option.textContent = [time, request, run.rate + '×', statuses[run.status] || '未完成', run.text.slice(0, 12)].join(' · ');
+    select.append(option);
   }
   if (state.selectedRunId) select.value = state.selectedRunId; $('save-observation').disabled = !selectedRun();
 }
@@ -208,11 +385,17 @@ function fillObservation() {
   $('heard-language').value = observation.heardLanguage; $('sync-result').value = observation.synchronization; $('sentence-stop').value = observation.sentenceStop; $('observation-note').value = observation.note;
   $('observation-status').textContent = observation.savedAt ? '這次觀察已保存。' : '';
 }
-function scheduleResults() { if (framePending) return; framePending = true; requestAnimationFrame(() => { framePending = false; renderResults(); }); }
+function renderMetrics(summary, dropped = 0) {
+  $('metric-events').textContent = summary ? summary.count + dropped : '—';
+  $('metric-single').textContent = summary?.singleHanRanges ?? '—';
+  $('metric-multi').textContent = summary?.multiCharacterRanges ?? '—';
+  $('metric-unknown').textContent = summary?.unknownLengths ?? '—';
+}
 function renderResults() {
-  const run = selectedRun(); const events = run?.events.filter((entry) => entry.type === 'boundary') || []; const summary = run ? summarizeBoundaries(run.text, events) : null;
-  $('metric-events').textContent = summary ? summary.count + (run.droppedBoundaryEvents || 0) : '—'; $('metric-single').textContent = summary?.singleHanRanges ?? '—';
-  $('metric-multi').textContent = summary?.multiCharacterRanges ?? '—'; $('metric-unknown').textContent = summary?.unknownLengths ?? '—';
+  const run = selectedRun();
+  const events = run?.events.filter((entry) => entry.type === 'boundary') || [];
+  const summary = run ? summarizeBoundaries(run.text, events) : null;
+  renderMetrics(summary, run?.droppedBoundaryEvents);
   if (run) {
     const invalid = summary.count - summary.knownRanges - summary.unknownLengths;
     const partial = events.filter((entry) => entry.partialGrapheme).length;
@@ -222,6 +405,7 @@ function renderResults() {
     if (partial) $('boundary-summary').textContent += ` 注意：${partial} 次範圍切開了完整字元，已用紅色框線標記，不能當作完整字高亮。`;
     if (run.eventsTruncated) $('boundary-summary').textContent += ` 紀錄已達上限，另有 ${run.droppedBoundaryEvents || 0} 次位置事件未保存，資料不完整；請縮短測試文字重試。`;
   }
+  if (!$('diagnostics').open) return;
   const table = $('event-table'); table.replaceChildren();
   if (!run) { const row = document.createElement('tr'); const td = document.createElement('td'); td.colSpan = 5; td.textContent = '尚無朗讀紀錄'; row.append(td); table.append(row); return; }
   for (const event of run.events.slice(-100)) {
@@ -233,15 +417,36 @@ function renderResults() {
 function saveObservation(quiet = false) {
   const run = selectedRun(); if (!run) return;
   run.observation = { heardLanguage: $('heard-language').value, synchronization: $('sync-result').value, sentenceStop: $('sentence-stop').value, note: $('observation-note').value.slice(0, 1000), savedAt: new Date().toISOString() };
-  persist(); if (!quiet) $('observation-status').textContent = storageError ? '已記錄於本次頁面，請匯出報告保存。' : '已保存，會包含在匯出報告。';
+  renderMethods(); persist(); if (!quiet) $('observation-status').textContent = storageError ? '已記錄於本次頁面，請匯出報告保存。' : '已保存，會包含在匯出報告。';
 }
 function setLanguage(language) {
-  if (language === state.language) return; cancelActive('language-change'); state.language = language; renderControls(); renderVoiceSelect(); persist(); status(`已切換${languageNames[language]}，請點一句測試。`);
+  if (language === state.language) return;
+  cancelActive('language-change');
+  state.language = language;
+  state.lastPreview = null;
+  renderControls(); renderVoiceSelect(); persist();
+  status('已選擇' + languageNames[language] + '，' + (selectedSentence() ? '請點一句試聽。' : '請先輸入課文。'));
 }
-function applyText(text) {
-  if (!text.trim()) { $('custom-message').textContent = '請先輸入文字。'; return; }
-  cancelActive('text-change'); state.text = text.slice(0, 2000); renderSentences(); persist(); $('custom-message').textContent = '已換成這段文字，請點字試讀。'; status('課文已更新，等待點讀。');
+function applyText() {
+  if (composing) return;
+  const text = $('custom-text').value.slice(0, 2000);
+  if (text === state.text) return;
+  cancelActive('text-change');
+  state.text = text;
+  if (!text.trim()) resetConsent();
+  renderSentences();
+  $('custom-message').textContent = storageError || (text.length === 2000 ? '已達 2000 字上限，請檢查文章結尾。' : '輸入時不會自動朗讀。');
+  $('reading-status').textContent = '';
+  $('speech-dot').className = 'speech-dot';
+  $('speech-status').textContent = selectedSentence() ? '按 A、B 或 C 試聽，之後點字會沿用這個讀法。' : '先輸入課文，再試聽同一句。';
+  schedulePersist();
 }
+function resetConsent() {
+  $('allow-auto').checked = false;
+  if (state.method === 'lang') state.method = 'both';
+  if (state.active && needsConsent(state.active.run.method)) cancelActive('consent-revoked');
+}
+
 function updateNetwork() {
   $('network-status').textContent = navigator.onLine ? '裝置顯示已連線' : '裝置顯示離線'; $('network-status').classList.toggle('offline', !navigator.onLine);
   $('display-mode').textContent = displayMode() === 'standalone' ? '主畫面 Web App' : '瀏覽器分頁';
@@ -269,7 +474,7 @@ async function setupOffline() {
     const registration = await navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' });
     const worker = await waitForActivation(registration.installing || registration.waiting || registration.active);
     const result = await queryOffline(worker); state.offline.version = result.version;
-    state.offline.ready = true; state.offline.controlled = Boolean(navigator.serviceWorker.controller); state.offline.message = '離線程式已準備好；本機語音仍需斷網試讀。';
+    state.offline.ready = true; state.offline.controlled = Boolean(navigator.serviceWorker.controller); state.offline.message = '離線程式已準備好。請斷網試讀本機語音。';
   } catch (error) { state.offline.message = `未能準備離線程式（${error.message}），請連網重新開啟。`; }
   $('offline-status').textContent = state.offline.message;
 }
@@ -277,25 +482,68 @@ async function exportReport() {
   saveObservation(true); persist();
   const report = {
     schema: 'study-voice-lab-report-v1', appVersion: VERSION, exportedAt: new Date().toISOString(),
-    notice: '事件統計不是同步通過證明。逐漢字同步及聽感以每次 observation 的人工判斷為準；unobserved 代表未判斷。',
+    notice: '逐漢字同步及聽感以每次 observation 的人工判斷為準。unobserved 代表未判斷。',
     environment: environment(), offlinePreparation: state.offline, voiceSnapshots: state.voiceSnapshots,
     runs: state.runs.map(({ clockStart, ...run }) => ({ ...run, boundarySummary: summarizeBoundaries(run.text, run.events.filter((event) => event.type === 'boundary')) })),
   };
   const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
   const filename = `ipad-voice-test-${new Date().toISOString().replaceAll(':', '-').slice(0, 19)}.json`;
   const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; document.body.append(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-  $('observation-status').textContent = '已產生 JSON 報告；請在下載項目／「檔案」中保存。報告包含測試文字及聲線資料。';
+  $('observation-status').textContent = '已產生 JSON 報告，包含測試文字及聲線資料。請在「檔案」中查看。';
 }
 
 $('lang-yue').addEventListener('click', () => setLanguage('yue'));
 $('lang-cmn').addEventListener('click', () => setLanguage('cmn'));
 $('refresh-voices').addEventListener('click', () => refreshVoices('manual'));
-$('voice-select').addEventListener('change', () => { cancelActive('voice-change'); const voice = chosenVoice(); if (voice) state.preferredVoices[state.language] = voiceKey(voice); persist(); status('聲線已更新，請點一句測試。'); });
-$('rate').addEventListener('input', () => { cancelActive('rate-change'); state.rate = Number($('rate').value); renderControls(); schedulePersist(); });
-for (const [id, delta] of [['font-down', -2], ['font-up', 2]]) $(id).addEventListener('click', () => { state.fontSize = Math.max(23, Math.min(43, state.fontSize + delta)); renderControls(); schedulePersist(); });
-$('stop').addEventListener('click', () => { cancelActive('manual-stop'); status('已停止。可點任何一句重新開始。'); persist(); });
-$('apply-text').addEventListener('click', () => applyText($('custom-text').value));
-$('restore-text').addEventListener('click', () => applyText(SAMPLE_TEXT));
+$('voice-select').addEventListener('change', () => {
+  cancelActive('voice-change');
+  state.lastPreview = null;
+  const voice = chosenVoice();
+  if (voice) state.preferredVoices[state.language] = voiceKey(voice);
+  renderMethods(); persist(); status('已更新聲線，請點選短句試聽。');
+});
+$('rate').addEventListener('input', () => {
+  cancelActive('rate-change');
+  state.lastPreview = null;
+  state.rate = Number($('rate').value);
+  renderControls(); renderMethods(); schedulePersist();
+  status('已調整速度，請重新點讀。');
+});
+for (const [id, delta] of [['font-down', -2], ['font-up', 2]]) $(id).addEventListener('click', () => {
+  state.fontSize = Math.max(23, Math.min(43, state.fontSize + delta));
+  renderControls(); schedulePersist();
+});
+for (const id of ['stop', 'stop-reading']) $(id).addEventListener('click', () => {
+  cancelActive(); status('已停止。可點任何一句重新開始。'); persist();
+});
+for (const method of Object.keys(METHODS)) {
+  $('test-' + method).addEventListener('click', () => speak(selectedSentence(), method, true));
+}
+for (const answer of Object.keys(HEARD)) {
+  $('heard-' + answer).addEventListener('click', () => markHeard(answer));
+}
+$('allow-auto').addEventListener('change', () => {
+  if (!autoAllowed()) {
+    resetConsent();
+    if (!state.active) status('已關閉自選聲線。點讀只會使用本機聲線。');
+  }
+  renderMethods();
+});
+const input = $('custom-text');
+input.addEventListener('compositionstart', () => { composing = true; cancelActive('text-change'); });
+input.addEventListener('compositionend', () => { composing = false; applyText(); });
+input.addEventListener('input', (event) => {
+  if (event.isComposing || composing) { cancelActive('text-change'); return; }
+  applyText();
+});
+input.addEventListener('change', () => { applyText(); persist(); });
+$('apply-text').addEventListener('click', () => {
+  input.blur?.();
+  applyText(); persist();
+  $('custom-message').textContent = storageError || (state.sentences.length ? '已在本機保存，可在下方點字試讀。' : '請先輸入課文。');
+});
+$('diagnostics').addEventListener('toggle', renderResults);
+$('details-results').addEventListener('toggle', renderResults);
 $('run-select').addEventListener('change', () => { state.selectedRunId = $('run-select').value; fillObservation(); renderResults(); });
 $('save-observation').addEventListener('click', () => saveObservation());
 for (const id of ['heard-language', 'sync-result', 'sentence-stop']) $(id).addEventListener('change', () => saveObservation(true));
@@ -307,13 +555,19 @@ $('sentences').addEventListener('pointermove', (event) => { if (pointer?.id === 
 $('sentences').addEventListener('pointerup', (event) => { if (pointer?.id === event.pointerId) suppressNextClick = pointer.moved || Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 12; pointer = null; });
 $('sentences').addEventListener('pointercancel', () => { pointer = null; suppressNextClick = true; });
 window.addEventListener('online', updateNetwork); window.addEventListener('offline', updateNetwork);
-window.addEventListener('pagehide', () => { cancelActive('page-hide'); persist(); });
+window.addEventListener('pagehide', () => {
+  cancelActive('page-hide'); resetConsent(); renderMethods(); persist();
+});
 navigator.serviceWorker?.addEventListener('controllerchange', () => { state.offline.controlled = Boolean(navigator.serviceWorker.controller); });
 
+resetConsent();
+input.value = state.text;
 renderControls(); renderSentences(); updateNetwork(); state.selectedRunId = state.runs.at(-1)?.id || null; renderRunSelect(); fillObservation(); renderResults();
 $('environment-info').textContent = '此頁不會用瀏覽器字串推斷完整系統版本。請手動填寫；報告另附瀏覽器、螢幕及開啟方式。';
 if (!supported) {
   $('support-warning').hidden = false; $('support-warning').textContent = '這個瀏覽器沒有提供所需的語音介面，請在 iPad Safari 開啟。';
   $('voice-select').replaceChildren(new Option('沒有語音介面', '')); $('voice-select').disabled = true; $('refresh-voices').disabled = true; status('此瀏覽器不支援語音測試。', 'error');
 } else { synth.addEventListener('voiceschanged', () => refreshVoices('voiceschanged')); refreshVoices('initial'); }
-persist(); setupOffline();
+if (supported && selectedSentence()) status('點選短句，或按 A、B、C 比較同一句。');
+if (!storageError) persist();
+setupOffline();

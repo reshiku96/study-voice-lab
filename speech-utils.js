@@ -3,9 +3,11 @@
  * matching DOM text offsets and SpeechSynthesisEvent.charIndex.
  */
 
-const SENTENCE_END = new Set(['。', '！', '？', '!', '?', '…']);
-const CLOSING_MARKS = new Set(Array.from('”’」』）》〉】〕〗〙〛〞）］｝)]}\"\''));
+const SENTENCE_END = new Set('。.．！？!?…，,：:；;');
+const CLOSING_MARKS = new Set('”’」』）》〉】〕〗〙〛〞）］｝)]}');
+const DIGIT = /[0-9０-９]/u;
 const SINGLE_HAN = /^\p{Script=Han}\p{Mark}*$/u;
+let graphemeSegmenter;
 
 function requireText(text) {
   if (typeof text !== 'string') {
@@ -13,23 +15,34 @@ function requireText(text) {
   }
 }
 
+function isNumericSeparator(text, index) {
+  const mark = text[index];
+  if (!DIGIT.test(text[index - 1])) return false;
+  if (mark === ':' || mark === '：' || mark === '.' || mark === '．') return DIGIT.test(text[index + 1]);
+  if (mark !== ',' && mark !== '，') return false;
+  // Keep each three-digit group in 1,000,000.50, but split a list like 1,2,3.
+  return DIGIT.test(text[index + 1]) && DIGIT.test(text[index + 2])
+    && DIGIT.test(text[index + 3]) && !DIGIT.test(text[index + 4]);
+}
+
 /**
- * Split on Chinese sentence punctuation, !, ?, ellipses, or line breaks.
- * Whitespace around a sentence is excluded; offsets still refer to the input.
- * Adjacent closing quotation/bracket marks belong to the preceding sentence.
- * This deliberately does not depend on locale-specific sentence segmenters.
+ * Each tap reads a short clause. Keep punctuation and closing quotes on its
+ * left, and preserve the original UTF-16 offsets even across trimmed spaces.
  */
 export function splitSentences(text) {
   requireText(text);
   const sentences = [];
+  const openQuotes = new Set();
   let start = 0;
+  let hasContent = false;
+  let pendingBreak = false;
 
   const append = (end) => {
     let contentStart = start;
     let contentEnd = end;
     while (contentStart < contentEnd && /\s/u.test(text[contentStart])) contentStart += 1;
     while (contentEnd > contentStart && /\s/u.test(text[contentEnd - 1])) contentEnd -= 1;
-    if (contentStart < contentEnd) {
+    if (hasContent) {
       sentences.push({
         id: `s${sentences.length}`,
         text: text.slice(contentStart, contentEnd),
@@ -38,28 +51,34 @@ export function splitSentences(text) {
       });
     }
     start = end;
+    hasContent = false;
+    pendingBreak = false;
   };
 
-  let index = 0;
-  while (index < text.length) {
+  for (let index = 0; index < text.length; index += 1) {
     const character = text[index];
     if (character === '\n' || character === '\r' || character === '\u2028' || character === '\u2029') {
       append(index);
-      index += character === '\r' && text[index + 1] === '\n' ? 2 : 1;
-      start = index;
+      start = index + 1;
+      openQuotes.clear();
       continue;
     }
+    if (/\s/u.test(character)) continue;
 
-    if (SENTENCE_END.has(character)) {
-      let end = index + 1;
-      while (end < text.length && (SENTENCE_END.has(text[end]) || CLOSING_MARKS.has(text[end]))) {
-        end += 1;
-      }
-      append(end);
-      index = end;
+    // Wait for the next clause before cutting, so nested closers and runs of
+    // punctuation stay together. A straight quote after a colon can open it.
+    if (SENTENCE_END.has(character) && !isNumericSeparator(text, index)) {
+      pendingBreak = hasContent;
       continue;
     }
-    index += 1;
+    if (CLOSING_MARKS.has(character)) continue;
+    if (character === '"' || character === "'") {
+      if (character === "'" && /[a-z]/i.test(text[index - 1] || '') && /[a-z]/i.test(text[index + 1] || '')) continue;
+      if (openQuotes.delete(character)) continue;
+      openQuotes.add(character);
+    }
+    if (pendingBreak) append(index);
+    if (!/\p{P}/u.test(character)) hasContent = true;
   }
   append(text.length);
   return sentences;
@@ -72,8 +91,8 @@ export function splitSentences(text) {
 export function graphemes(text) {
   requireText(text);
   if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
-    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-    return Array.from(segmenter.segment(text), ({ segment, index }) => ({
+    graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    return Array.from(graphemeSegmenter.segment(text), ({ segment, index }) => ({
       text: segment,
       start: index,
       end: index + segment.length,
