@@ -1,116 +1,80 @@
 <!doctype html>
-<html lang="zh-Hant">
+<html lang="zh-Hant-HK">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f4f3ed">
+  <meta name="theme-color" content="#fff2d9">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-title" content="點讀測試">
-  <meta name="description" content="自己打字或貼上課文，自動分成短句。點任何字，試聽廣東話和普通話。">
-  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="description" content="孩子的點讀小書架，在 iPad 加入課文，點字聽廣東話或普通話。">
+  <title>我的點讀書架</title>
   <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./touch-icon.png">
   <link rel="stylesheet" href="./styles.css">
-  <title>點讀實驗室 · 課文閱讀 v3</title>
   <script type="module" src="./app.js"></script>
 </head>
 <body>
-  <div class="app-shell">
-    <header class="site-header">
-      <a class="brand" href="./" aria-label="點讀實驗室首頁"><img src="./icon.svg" width="38" height="38" alt="">點讀實驗室<span class="version">v3</span></a>
-      <div class="network"><span id="display-mode"></span><span id="network-status" class="status-pill">檢查連線中</span></div>
+<main id="app" class="app" aria-busy="true">
+  <section id="shelf-view" class="view room" aria-labelledby="shelf-title">
+    <div class="awning" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <header class="shelf-header bar">
+      <div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="./characters.svg#ss-ribbon"/></svg><h1 id="shelf-title">我的小書架</h1></div>
+      <nav class="tools" aria-label="書架工具"><button id="edit-library" class="ctrl" disabled><span aria-hidden="true">✎</span> 編輯</button><button id="open-settings" class="ctrl" disabled><span aria-hidden="true">⚙</span> 設定</button></nav>
     </header>
-    <main>
-      <noscript><p class="notice warning">請先在 Safari 啟用 JavaScript，再重新開啟本頁。</p></noscript>
-      <div id="support-warning" class="notice warning" role="alert" hidden></div>
-      <div class="workspace">
-        <section class="writing-panel panel" aria-labelledby="page-title">
-          <div class="editor">
-          <div class="section-heading"><h1 id="page-title"><label for="custom-text">輸入你的課文</label></h1><span id="text-count" class="count"></span></div>
-          <textarea id="custom-text" rows="4" maxlength="2000" spellcheck="false" placeholder="在這裡打字或貼上文章，保留原來的段落。" aria-describedby="custom-message"></textarea>
-          <div class="entry-actions">
-            <span id="custom-message" class="field-note" role="status">輸入時不會自動朗讀。</span>
-            <button id="apply-text" class="secondary-button" type="button" disabled>開始閱讀</button>
-          </div>
-          </div>
-          <div class="reading-header">
-            <button id="exit-reading" class="reader-only text-button" type="button"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14 5-7 7 7 7"/></svg>返回</button>
-            <h2 id="reading-title">課文預覽 <span class="count" id="clause-count" aria-live="polite"></span></h2>
-            <div class="font-controls"><button class="reader-only" id="reader-language" type="button">廣東話</button><button id="stop-reading" class="stop-button" type="button" disabled>■ 停止</button><button id="font-down" type="button" aria-label="縮小課文字體">字−</button><button id="font-up" type="button" aria-label="放大課文字體">字＋</button></div>
-          </div>
-          <div class="preview-layout">
-            <p class="reading-hint" id="reading-hint"></p>
-            <label class="check-clauses"><input type="checkbox" id="show-clauses" autocomplete="off">檢查分句</label>
-          </div>
-          <div id="sentences" class="sentences" role="group" aria-label="點字朗讀課文"></div>
-          <nav class="reader-only pagination" aria-label="課文翻頁">
-            <button type="button" id="page-back" disabled>‹ 上一頁</button>
-            <span id="page-counter" aria-live="polite"></span>
-            <button type="button" id="page-next" disabled>下一頁 ›</button>
-          </nav>
-          <div id="empty-reader" class="empty-reader">
-            <svg viewBox="0 0 80 56" width="72" height="50" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M40 15Q29 6 7 10v35q19-4 33 4 14-8 33-4V10q-22-4-33 5v34"/><path d="M16 19q8-1 16 2m-16 6q8-1 16 2m-16 6q6-1 11 1m21-15q8-3 16-2m-16 10q8-3 16-2m-16 10q5-2 11-2"/></svg>
-            <strong>在這裡點字，聽一句</strong><span>課文會保留原來的段落和換行。</span>
-          </div>
-          <p id="reading-status" class="field-note" role="status"></p>
-          <div class="legend" id="legend"><span><i class="legend-range"></i>系統回報的文字範圍</span><span><i class="legend-cursor"></i>只回報起點</span></div>
-        </section>
-        <div class="side-panel">
-        <section class="controls-panel panel" aria-labelledby="controls-title">
-          <h2 id="controls-title">選擇聲線</h2>
-          <div class="language-switch" role="group" aria-label="朗讀語言"><button id="lang-yue" type="button" aria-pressed="true">廣東話</button><button id="lang-cmn" type="button" aria-pressed="false">普通話</button></div>
-          <label for="voice-select">iPad／裝置的本機聲線</label>
-          <select id="voice-select" aria-describedby="voice-help"><option value="">正在取得聲線…</option></select>
-          <p id="voice-help" class="field-note"></p>
-          <details class="voice-tips"><summary>選了普通話，仍然聽到廣東話？</summary><p>可試將 iPad「設定」裡「輔助使用」的朗讀預設語言改為國語，再回來切換廣東話和普通話。這會影響 iPad 其他朗讀功能。</p></details>
-          <button id="refresh-voices" type="button" class="text-button">↻ 重新取得聲線</button>
-          <p id="refresh-status" class="field-note" role="status" aria-live="polite"></p>
-          <div class="control-divider"></div>
-          <div class="label-row"><label for="rate">朗讀速度</label><output id="rate-value" for="rate">0.8×</output></div>
-          <input id="rate" type="range" min="0.5" max="1.1" step="0.1" value="0.8">
-          <div class="range-labels"><span>慢速</span><span>快速</span></div>
-        </section>
-        <section class="preview-panel panel" aria-labelledby="preview-title">
-          <div class="section-heading"><h2 id="preview-title">比較三種讀法</h2><button id="stop" class="stop-button" type="button" disabled><span aria-hidden="true">■</span> 停止</button></div>
-          <div class="preview-line"><span class="preview-n" id="preview-number"></span><p id="preview-text"></p></div>
-          <label class="permission"><input id="allow-auto" type="checkbox" autocomplete="off"><span>允許 B 和瀏覽器預設自選聲線<span class="permission-detail">可能經網絡傳送所讀的小句。私人課文請用 A 或 C。</span></span></label>
-          <div class="methods" role="group" aria-label="播放相同的試聽句">
-            <button type="button" class="method" id="test-both" aria-pressed="false" aria-label="試聽 A 聲線和語言"><span class="method-top">A<span class="play" aria-hidden="true"></span></span><span>聲線和語言</span></button>
-            <button type="button" class="method" id="test-lang" aria-pressed="false" aria-label="試聽 B 只指定語言"><span class="method-top">B<span class="play" aria-hidden="true"></span></span><span>只指定語言</span></button>
-            <button type="button" class="method" id="test-voice" aria-pressed="false" aria-label="試聽 C 只指定聲線"><span class="method-top">C<span class="play" aria-hidden="true"></span></span><span>只指定聲線</span></button>
-          </div>
-          <div class="speech-status" role="status" aria-live="polite"><span id="speech-dot" class="speech-dot"></span><span id="speech-status">先輸入課文，再試聽同一句。</span></div>
-          <div class="heard-row" role="group" aria-labelledby="heard-prompt">
-            <span id="heard-prompt">你聽到甚麼？</span>
-            <div class="heard-choices"><button type="button" id="heard-yue" disabled>廣東話</button><button type="button" id="heard-cmn" disabled>普通話</button><button type="button" id="heard-silent" disabled>無聲</button><button type="button" id="heard-other" disabled>其他</button></div>
-          </div>
-          <p id="quick-summary" aria-live="polite"></p>
-          <div class="default-row"><button id="test-default" type="button" class="text-button"><span class="play" aria-hidden="true"></span>試聽瀏覽器預設</button><span>不指定聲線及語言</span></div>
-        </section>
-        </div>
-      </div>
-      <details class="results-panel panel" id="details-results">
-        <summary>查看高亮統計及朗讀紀錄</summary>
-        <div class="section-heading"><h2>本機測試紀錄</h2><button id="export-report" class="secondary-button" type="button">匯出測試報告 ↗</button></div>
-        <p class="section-copy">回報位置與實際聽感分開記錄。你可以直接告訴我們 A、B、C 的結果，無需匯出檔案。</p>
-        <div class="metrics"><div><strong id="metric-events">—</strong><span>位置回報</span></div><div><strong id="metric-single">—</strong><span>單一漢字範圍</span></div><div><strong id="metric-multi">—</strong><span>多字範圍</span></div><div><strong id="metric-unknown">—</strong><span>長度未知</span></div></div>
-        <p id="boundary-summary" class="summary-line">朗讀後可查看裝置回報的高亮位置。</p>
-        <div class="observation-grid">
-          <div><label for="run-select">這次觀察的朗讀紀錄</label><select id="run-select"><option value="">尚無紀錄</option></select></div>
-          <div><label for="heard-language">聽起來的語言</label><select id="heard-language"><option value="unobserved">尚未判斷</option><option value="yue">廣東話</option><option value="cmn">普通話</option><option value="other">其他</option><option value="correct">確實是所選的粵語／普通話</option><option value="wrong">語言不正確</option><option value="silent">沒有聲音</option></select></div>
-          <div><label for="sync-result">實際高亮效果</label><select id="sync-result"><option value="unobserved">尚未判斷</option><option value="per-character">每個漢字均跟聲高亮</option><option value="phrases">只能跟隨詞或片段</option><option value="out-of-sync">有高亮，但與聲音不同步</option><option value="no-boundaries">沒有位置回報／沒有高亮</option></select></div>
-          <div><label for="sentence-stop">讀完一句後</label><select id="sentence-stop"><option value="unobserved">尚未判斷</option><option value="yes">有正常停止</option><option value="no">沒有正常停止</option><option value="interrupted">這次中途停止／切句</option></select></div>
-        </div>
-        <label for="observation-note" class="note-label">補充（可留空）</label><textarea id="observation-note" rows="2" maxlength="1000" placeholder="例如：普通話正確，但兩個字一起高亮。"></textarea><div class="button-row"><button id="save-observation" class="secondary-button" type="button" disabled>保存這次觀察</button><span id="observation-status" class="field-note" role="status"></span></div>
-      </details>
-      <details class="technical-panel panel" id="diagnostics"><summary>技術紀錄與裝置資料 <span>協助判斷可行性</span></summary><div class="technical-content">
-        <div class="observation-grid"><div><label for="device-model">iPad 型號（手動填寫）</label><input id="device-model" placeholder="例如：iPad 第 10 代" maxlength="120"></div><div><label for="os-version">設定顯示的完整 iPadOS 版本</label><input id="os-version" placeholder="包括版本／build（如有）" maxlength="120"></div></div>
-        <p id="environment-info" class="field-note"></p><p id="storage-status" class="field-note"></p>
-        <h3>本次位置事件</h3><div class="table-wrap"><table><thead><tr><th>事件</th><th>時間（秒）</th><th>起點</th><th>長度</th><th>系統範圍</th></tr></thead><tbody id="event-table"><tr><td colspan="5">尚無朗讀紀錄</td></tr></tbody></table></div>
-        <h3>瀏覽器實際提供的聲線</h3><p id="voice-count" class="field-note">尚未取得</p><div class="table-wrap"><table><thead><tr><th>聲線</th><th>語言</th><th>服務</th></tr></thead><tbody id="voice-table"></tbody></table></div>
-      </div></details>
-      <div class="offline-info"><span id="offline-status">檢查離線準備狀態…</span><span>首次開啟和取得更新需連網。</span></div>
-    </main>
-    <footer>點讀實驗室 · 閱讀預覽 v3<span>課文及測試紀錄會儲存在這部裝置。</span></footer>
-  </div>
+    <p id="shelf-hint" class="shelf-hint">正在打開小書架…</p>
+    <div id="empty-shelf" class="empty-shelf" hidden>
+      <div class="welcome-friends" aria-hidden="true"><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-pebble"/></svg><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-dandy"/></svg><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-astro"/></svg></div>
+      <h2>故事，從這裏開始</h2><p>把想讀的課文放進來，<br>一起慢慢讀、慢慢聽。</p>
+      <button id="add-first" class="ctrl hot">＋ 加入第一篇課文</button>
+    </div>
+    <div id="book-grid" class="library" aria-label="已保存課文"></div>
+    <div class="wood-shelf" aria-hidden="true"><span></span></div>
+    <footer class="shelf-footer"><button id="shelf-prev" class="ctrl round" aria-label="書架上一頁" disabled>‹</button><span id="shelf-pages">我的閱讀角落</span><button id="shelf-next" class="ctrl round" aria-label="書架下一頁" disabled>›</button><button id="add-book" class="ctrl hot" hidden>＋ 加課文</button></footer>
+    <p id="shelf-storage-note" class="shelf-note">課文保存在這部裝置，記得定期備份。</p>
+  </section>
+  <section id="editor-view" class="view sheet" aria-labelledby="editor-heading" hidden>
+    <header class="bar sheet-header"><button id="editor-back" class="ctrl">‹ 返回</button><h2 id="editor-heading">加入課文</h2><button id="save-book" class="ctrl hot" type="submit" form="editor-form">儲存</button></header>
+    <form id="editor-form" class="form-body">
+      <label for="book-title">課文名稱</label><input id="book-title" required autocomplete="off" placeholder="為這篇課文起個名字">
+      <fieldset><legend>選一位閱讀小夥伴</legend><div id="character-picker" class="character-picker"></div></fieldset>
+      <div class="bar"><label for="book-text">課文全文</label><button id="import-text" class="ctrl small" type="button">匯入 TXT</button></div>
+      <textarea id="book-text" required placeholder="在這裏輸入或貼上全文，原來的段落會保留下來。" spellcheck="false"></textarea>
+      <p class="mini">直接在 iPad 加入便可以。儲存後，點任何字就會讀出所在的小句。</p>
+      <p id="editor-error" class="error inline-error" role="alert" hidden></p>
+    </form>
+  </section>
+  <section id="reader-view" class="view reading-sheet" aria-labelledby="reading-title" hidden>
+    <header class="reader-header bar"><button id="reader-back" class="ctrl">‹ 書架</button><div class="segmented" role="group" aria-label="朗讀語言"><button data-language="yue" aria-pressed="true">廣東話</button><button data-language="cmn" aria-pressed="false">普通話</button></div><div class="tools font-tools"><button id="font-smaller" class="ctrl square" aria-label="縮小文字">A−</button><button id="font-larger" class="ctrl square" aria-label="放大文字">A＋</button></div></header>
+    <h2 id="reading-title"></h2>
+    <div class="reading-area"><div data-reader-text class="reading-text" aria-label="課文，點字朗讀"></div></div>
+    <div class="speech-status"><p id="reader-status" role="status" aria-live="polite"></p><button id="stop-reading" class="ctrl small" disabled>■ 停止</button></div>
+    <footer class="reader-footer"><button id="page-prev" class="ctrl" aria-label="課文上一頁">‹ 上一頁</button><div class="page-buddy"><span id="reader-buddy" aria-hidden="true"><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-dandy"/></svg></span><span id="reader-pages" aria-live="polite">1 / 1</span></div><button id="page-next" class="ctrl" aria-label="課文下一頁">下一頁 ›</button></footer>
+  </section>
+  <section id="settings-view" class="view sheet" aria-labelledby="settings-heading" hidden>
+    <header class="bar sheet-header"><button id="settings-back" class="ctrl">‹ 書架</button><h2 id="settings-heading">閱讀設定</h2><span class="header-spacer" aria-hidden="true"></span></header>
+    <div class="settings-body">
+      <section class="settings-card" aria-labelledby="preferences-heading"><h3 id="preferences-heading">讀得舒服一點</h3>
+        <label class="option" for="setting-language"><span>朗讀語言</span><select id="setting-language"><option value="yue">廣東話</option><option value="cmn">普通話</option></select></label>
+        <label class="option" for="setting-rate"><span>朗讀速度 <output id="rate-value" for="setting-rate">0.8×</output></span><input id="setting-rate" type="range" min="0.5" max="1.1" step="0.1"></label>
+        <label class="option" for="setting-font"><span>文字大小 <output id="font-value" for="setting-font">29</output></span><input id="setting-font" type="range" min="23" max="43" step="2"></label>
+        <label class="option" for="setting-buddy"><span>頁碼旁的小夥伴</span><input id="setting-buddy" type="checkbox" role="switch"></label>
+      </section>
+      <section class="settings-card" aria-labelledby="voices-heading"><h3 id="voices-heading">iPad／裝置的本機聲線</h3><p class="mini">朗讀由這部裝置完成，不使用雲端語音服務。</p>
+        <label for="voice-yue">廣東話聲線</label><select id="voice-yue"></select><label for="voice-cmn">普通話聲線</label><select id="voice-cmn"></select>
+        <div class="bar"><button id="refresh-voices" class="ctrl">重新取得聲線</button><span id="voice-status" class="mini" role="status"></span></div>
+        <details><summary>粵普切換和增強聲線的說明</summary><p>這部 iPad 先前測試時，將系統朗讀預設設為「國語」後，網頁才可正常切換粵普。如兩種選擇都讀成廣東話，可到 iPad「設定」的「輔助使用」朗讀設定檢查預設語言。</p><p>網頁未必能取得已下載的增強聲線版本。重新取得會更新裝置回報的清單，音質仍由 iPad 決定。</p><p>高亮跟隨系統回報的位置，部分字可能沒有回報，亦可能按詞組高亮。</p></details>
+      </section>
+      <section class="settings-card" aria-labelledby="backup-heading"><h3 id="backup-heading">好好保存故事</h3><p class="mini">課文只保存在這個瀏覽器。清除網站資料可能令書架遺失，請定期將備份存入「檔案」。</p><div class="tools"><button id="export-backup" class="ctrl">下載完整備份</button><button id="restore-backup" class="ctrl">還原備份</button></div><p class="mini">還原會合併課文並套用備份設定，相同原文只保留一篇。</p></section>
+      <section class="settings-card" aria-labelledby="offline-heading"><h3 id="offline-heading">隨時打開書架</h3><p id="offline-status" class="mini" role="status">正在檢查離線準備…</p><div class="tools"><button id="check-update" class="ctrl">檢查程式更新</button><button id="apply-update" class="ctrl hot" hidden>重新開啟新版</button></div><p class="mini">Safari 分享選單 →「加入主畫面」。首次準備及程式更新需要網絡。聲線須先在 iPad 下載。</p></section>
+      <p class="version-note">我的點讀書架 1.0.0 · 家庭閱讀角落<br>角色屬原權利人，這是非官方家庭自用作品。</p>
+    </div>
+  </section>
+  <div id="app-message" class="app-message" role="status" hidden></div>
+</main>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-description"><form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-description"></p><div class="dialog-actions"><button class="ctrl" value="cancel" autofocus>取消</button><button id="confirm-accept" class="ctrl hot" value="accept">確定</button></div></form></dialog>
+<input id="text-file" type="file" accept=".txt,text/plain" hidden>
+<input id="backup-file" type="file" accept=".json,application/json" hidden>
+<noscript><p class="error">請開啟 JavaScript，以使用課文保存和點讀功能。</p></noscript>
 </body>
 </html>

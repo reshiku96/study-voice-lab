@@ -1,10 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
-  <title id="title">粵普語音測試</title>
-  <rect width="512" height="512" rx="112" fill="#175c63"/>
-  <path d="M106 138h126c29 0 53 13 64 24 11-11 35-24 64-24h46v238h-46c-28 0-50 8-64 23-14-15-36-23-64-23H106z" fill="#fff"/>
-  <path d="M256 165v199" fill="none" stroke="#d2e7e6" stroke-width="12" stroke-linecap="round"/>
-  <path d="M138 196h70m-70 45h70m-70 45h44" fill="none" stroke="#175c63" stroke-width="13" stroke-linecap="round"/>
-  <circle cx="350" cy="270" r="76" fill="#f2bc59"/>
-  <path d="M308 254h21l25-21v74l-25-21h-21z" fill="#173c42"/>
-  <path d="M371 247c13 12 13 34 0 46m18-62c23 23 23 56 0 79" fill="none" stroke="#173c42" stroke-width="10" stroke-linecap="round"/>
+  <title id="title">我的點讀書架</title>
+  <rect width="512" height="512" rx="112" fill="#fff2d9" />
+  <rect x="35" y="35" width="442" height="442" rx="91" fill="none" stroke="#edcfaa" stroke-width="5" />
+  <path d="M71 383Q256 403 441 383" fill="none" stroke="#e6ba80" stroke-width="13" stroke-linecap="round" />
+  <svg x="73" y="60" width="366" height="366" viewBox="0 0 48 48">
+    <g stroke="#3a2734" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <path fill="#e58c64" d="M3 11Q15 8 24 15Q33 8 45 11V39Q33 37 24 43Q13 36 3 39Z" />
+      <path fill="#fffbde" d="M6 6Q17 6 24 13Q31 6 42 6V34Q30 34 24 40Q17 34 6 34Z" />
+      <path d="M24 14V39" fill="none" />
+      <path fill="#68bda9" d="M29 10L35 7V20L32 18L29 21Z" />
+      <path d="M11 19v2M18 19v2M12 26q3 3 6 0M29 26h8M29 30h5" fill="none" stroke-width="2" />
+    </g>
+  </svg>
 </svg>

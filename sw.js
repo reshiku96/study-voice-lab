@@ -1,7 +1,7 @@
 "use strict";
 
 // Keep the scope in the cache key: GitHub Pages repositories share an origin.
-const CACHE_NAMESPACE = "study-voice-lab-v7804932355101075508";
+const CACHE_NAMESPACE = "study-voice-lab-v6344729642685418039";
 const SCOPE_URL = new URL(self.registration.scope);
 const SCOPE_SUFFIX = `::${SCOPE_URL.href}`;
 const CACHE_NAME = `${CACHE_NAMESPACE}${SCOPE_SUFFIX}`;
@@ -11,8 +11,14 @@ const APP_SHELL = [
   "app.js",
   "styles.css",
   "speech-utils.js",
+  "reader.js",
+  "storage.js",
+  "characters.svg",
   "manifest.webmanifest",
   "icon.svg",
+  "touch-icon.png",
+  "icon-192.png",
+  "icon-512.png",
 ].map((path) => new URL(path, SCOPE_URL).href);
 const APP_SHELL_URLS = new Set(APP_SHELL);
 
@@ -48,6 +54,8 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
+  // SVG <use> selects symbols with a fragment. All symbols share one file.
+  url.hash = "";
   if (url.origin !== SCOPE_URL.origin) return;
   if (!url.pathname.startsWith(SCOPE_URL.pathname)) return;
 
@@ -55,7 +63,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE_NAME);
-        // This diagnostic app has one entry page, also used when offline.
+        // The reading library has one entry page, also used when offline.
         return (await cache.match(INDEX_URL)) || fetch(request);
       })(),
     );
@@ -67,11 +75,11 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(request);
+      const cached = await cache.match(url.href);
       if (cached) return cached;
       const response = await fetch(request);
       if (response.ok && response.type === "basic") {
-        await cache.put(request, response.clone());
+        await cache.put(url.href, response.clone());
       }
       return response;
     })(),
