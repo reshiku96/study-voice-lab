@@ -15,17 +15,18 @@ REPO = f'{OWNER}/study-voice-lab'
 TARGET = f'/repos/{REPO}'
 SOURCE = {'branch': 'main', 'path': '/'}
 FILES = ('index.html', 'app.js', 'styles.css', 'speech-utils.js', 'reader.js', 'storage.js',
-         'family-crypto.js', 'family-sync.js', 'text-normalization.js',
+         'family-crypto.js', 'family-sync.js', 'cloud-config.js', 'cloud-sync.js', 'cloud-crypto.js', 'text-normalization.js',
          'qr-code.js', 'vendor/qrcode.mjs', 'vendor/qrcode-LICENSE.txt',
          'characters.svg', 'manifest.webmanifest', 'icon.svg', 'touch-icon.png',
          'icon-192.png', 'icon-512.png', 'sw.js', '.nojekyll',
          'README.md', 'PLAN.md', 'package.json', 'server.mjs', 'manager-server.mjs', 'manager-credential.py',
-         '管理課文.cmd', 'publish.py', '.gitignore',
+         '管理課文.cmd', 'publish.py', '.gitignore', 'build-cloud.mjs', 'cloud-worker.mjs', 'cloud-schema.sql', 'wrangler.jsonc',
          'tests/app.test.mjs', 'tests/app-runtime.test.mjs', 'tests/reader.test.mjs',
          'tests/storage.test.mjs', 'tests/speech-utils.test.mjs', 'tests/sw.test.mjs',
          'tests/family-crypto.test.mjs', 'tests/family-sync.test.mjs',
          'tests/manager-server.test.mjs', 'tests/text-normalization.test.mjs',
          'tests/qr-code.test.mjs',
+         'tests/cloud-storage.test.mjs', 'tests/cloud-sync.test.mjs', 'tests/cloud-worker.test.mjs', 'tests/build-cloud.test.mjs', 'tests/server.test.mjs',
          'tests/publish.test.py')
 BINARY_FILES = frozenset(('touch-icon.png', 'icon-192.png', 'icon-512.png'))
 LAST_RELEASE = ROOT / '.pages-head'

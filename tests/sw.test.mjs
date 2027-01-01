@@ -16,6 +16,9 @@ const SHELL_FILES = [
   "storage.js",
   "family-crypto.js",
   "family-sync.js",
+  "cloud-config.js",
+  "cloud-sync.js",
+  "cloud-crypto.js",
   "text-normalization.js",
   "qr-code.js",
   "vendor/qrcode.mjs",
@@ -82,7 +85,7 @@ function createWorker({
   }
 
   vm.runInNewContext(source, {
-    URL, Set, Request,
+    URL, Set, Request, Response,
     self: {
       registration: { scope },
       addEventListener: (name, handler) => listeners.set(name, handler),
@@ -153,6 +156,7 @@ test("install waits for the complete repository-relative app shell before activa
   for (const request of requests) {
     assert.ok(request instanceof Request);
     assert.equal(request.cache, "reload", "installation must bypass the HTTP cache");
+    assert.equal(request.redirect, "error", "shell redirects must not enter the offline cache");
   }
   gate.resolve();
   await installed;
@@ -251,6 +255,21 @@ test("offline navigation under a GitHub Pages repository uses its cached index",
   }
   assert.deepEqual(worker.calls.fetch, [], "cached navigation must not need the network");
   assert.ok(worker.calls.matched.every(({ url }) => url === `${REPO_SCOPE}index.html`));
+});
+
+test("navigation recovers an older index cached through a host redirect", async () => {
+  const worker = createWorker();
+  await worker.lifecycle("install");
+  const previous = new Response("offline article shell", { headers: { "Content-Type": "text/html" } });
+  Object.defineProperty(previous, "redirected", { value: true });
+  worker.buckets.get(`${CACHE_VERSION}::${REPO_SCOPE}`).set(`${REPO_SCOPE}index.html`, previous);
+  worker.setOffline(true);
+  const result = await worker.request({ method: "GET", url: REPO_SCOPE, mode: "navigate" }).response;
+  assert.equal(result.redirected, false);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get("Content-Type"), "text/html");
+  assert.equal(await result.text(), "offline article shell");
+  assert.deepEqual(worker.calls.fetch, []);
 });
 
 test("explicit shell resources are cache-first and a successful cache miss is refilled", async () => {

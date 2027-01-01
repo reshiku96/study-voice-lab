@@ -15,12 +15,24 @@ const anchorFor = (value, text) => Math.min(Math.max(0, Number.isInteger(value) 
 const validSourceId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\u0000-\u001f\u007f]/u.test(value);
 const sharedBook = (book) => typeof book.familyId === 'string' && typeof book.sourceBookId === 'string';
 const backupBook = (book) => {
-  const { familyId, sourceBookId, ...content } = book;
+  const { familyId, sourceBookId, cloudFamilyId, cloudBookId, cloudVersion, cloudLocalRevision, ...content } = book;
   return content;
 };
 const publishableContents = (books) => books.map(({ id, title, text, character, createdAt, updatedAt, originalText }) => ({
   id, title, text, character, createdAt, updatedAt, ...(typeof originalText === 'string' && originalText !== text ? { originalText } : {}),
 }));
+const cloudBook = (book) => typeof book.cloudFamilyId === 'string' && typeof book.cloudBookId === 'string';
+const cloudId = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
+const cloudVersion = (value) => Number.isSafeInteger(value) && value >= 0;
+const cloudContents = (book, id = book.id) => ({ ...publishableContents([book])[0], id });
+const cloudQueue = (state) => state.cloudOutbox ||= [];
+const sameCloudEntry = (entry, familyId, remoteId) => entry.familyId === familyId && entry.remoteId === remoteId;
+const rememberCloudVersion = (state, familyId, remoteId, version, deleted) => {
+  const versions = state.cloudRemoteVersions ||= [];
+  const previous = versions.find((entry) => sameCloudEntry(entry, familyId, remoteId));
+  if (!previous) versions.push({ familyId, remoteId, version, deleted });
+  else if (version >= previous.version) { previous.version = version; previous.deleted = deleted; }
+};
 
 function originalTextFrom(input, text, fallback) {
   if (input === undefined) return fallback === text ? undefined : fallback;
@@ -180,6 +192,7 @@ export class LibraryStore {
       if (input.id && index < 0) throw new Error('找不到這篇課文，請返回書架再試。');
       const old = index >= 0 ? state.books[index] : null;
       if (old && sharedBook(old)) throw new Error('這篇課文由家庭書架管理，請在電腦修改後發布。');
+      if (old && cloudBook(old)) throw new Error('請先連接這篇課文的家庭書架，再儲存修改。');
       const character = input.character ?? old?.character ?? CHARACTERS[state.books.length % CHARACTERS.length];
       if (!CHARACTERS.includes(character)) throw new Error('請重新選擇課文封面。');
       const now = this.now();
@@ -202,6 +215,7 @@ export class LibraryStore {
       const index = state.books.findIndex((book) => book.id === id);
       if (index < 0) return false;
       if (sharedBook(state.books[index])) throw new Error('這篇課文由家庭書架管理，請在電腦刪除後發布。');
+      if (cloudBook(state.books[index])) throw new Error('請先連接這篇課文的家庭書架，再刪除課文。');
       state.books.splice(index, 1);
       return true;
     });
@@ -279,6 +293,180 @@ export class LibraryStore {
       }).concat(additions);
       state.familyLibraries = families.filter((family) => family.id !== library.id).concat({ id: library.id, revision: library.revision });
       result.total = state.books.length;
+      return result;
+    });
+  }
+
+  getCloudOutbox(familyId) {
+    return this.transaction(false, (state) => (state.cloudOutbox || []).filter((entry) => entry.familyId === familyId));
+  }
+
+  /** A lesson and its upload intent commit together, before any network work. */
+  saveCloudBook(input, familyId, expected = {}) {
+    if (!cloudId(familyId) || !object(input) || typeof input.title !== 'string' || !input.title.trim() || input.title.length > 500 || !readable(input.text) || input.text.length > 1000000) return Promise.reject(new Error('請填寫有效的課文名稱及全文。'));
+    return this.transaction(true, (state) => {
+      let old = input.id ? state.books.find((book) => book.id === input.id) : null;
+      if (input.id && !old) throw new Error('找不到這篇課文，請返回書架再試。');
+      if (old && (sharedBook(old) || (cloudBook(old) && old.cloudFamilyId !== familyId))) throw new Error('這篇課文屬於另一個家庭來源，原有內容已保留。');
+      const stale = old && cloudBook(old) && ((expected.expectedVersion !== undefined && old.cloudVersion !== expected.expectedVersion) || (expected.expectedLocalRevision !== undefined && old.cloudLocalRevision !== expected.expectedLocalRevision));
+      const source = old;
+      if (stale) old = null;
+      const character = input.character ?? source?.character ?? CHARACTERS[state.books.length % CHARACTERS.length];
+      if (!CHARACTERS.includes(character)) throw new Error('請重新選擇課文封面。');
+      const id = old?.id || this.newId(state.books);
+      const remoteId = old?.cloudBookId || (cloudId(id) ? id : this.newId(state.books));
+      const title = input.title.trim() + (stale ? '（保留修改）' : '');
+      const changedText = old?.text !== input.text;
+      const book = { id, title: title.slice(0, 500), text: input.text, character, createdAt: old?.createdAt ?? this.now(), updatedAt: this.now(), anchor: changedText ? 0 : anchorFor(old?.anchor || 0, input.text), lastReadAt: old?.lastReadAt || 0, cloudFamilyId: familyId, cloudBookId: remoteId, cloudVersion: old?.cloudVersion || 0, cloudLocalRevision: (old?.cloudLocalRevision || 0) + 1 };
+      const originalText = originalTextFrom(input.originalText, input.text, changedText ? undefined : old?.originalText);
+      if (originalText !== undefined) { if (originalText.length > 1000000) throw new Error('課文原文過長，原有內容已保留。'); book.originalText = originalText; }
+      const queue = cloudQueue(state);
+      const existing = queue.find((entry) => sameCloudEntry(entry, familyId, remoteId));
+      const desired = { kind: 'put', book: cloudContents(book, remoteId), localRevision: book.cloudLocalRevision };
+      if (existing?.envelope || existing?.kind === 'delete') existing.next = desired;
+      else {
+        const entry = { familyId, remoteId, localId: id, baseVersion: book.cloudVersion, mutationId: this.newId([]), ...desired };
+        if (existing) queue.splice(queue.indexOf(existing), 1, entry); else queue.push(entry);
+      }
+      if (old) state.books[state.books.indexOf(old)] = book; else state.books.push(book);
+      return book;
+    });
+  }
+
+  deleteCloudBook(id, familyId, expected = {}) {
+    return this.transaction(true, (state) => {
+      const book = state.books.find((item) => item.id === id);
+      if (!book) return false;
+      if (sharedBook(book) || (cloudBook(book) && book.cloudFamilyId !== familyId)) throw new Error('這篇課文屬於另一個家庭來源，原有內容已保留。');
+      if (cloudBook(book) && ((expected.expectedVersion !== undefined && book.cloudVersion !== expected.expectedVersion) || (expected.expectedLocalRevision !== undefined && book.cloudLocalRevision !== expected.expectedLocalRevision))) throw new Error('這篇課文已有新修改，未有刪除。請更新書架後再確認。');
+      if (cloudBook(book)) {
+        const queue = cloudQueue(state);
+        const existing = queue.find((entry) => sameCloudEntry(entry, familyId, book.cloudBookId));
+        if (existing?.envelope || existing?.kind === 'delete') existing.next = { kind: 'delete', book: null, localRevision: book.cloudLocalRevision + 1 };
+        else if (existing && existing.baseVersion === 0) queue.splice(queue.indexOf(existing), 1);
+        else {
+          const entry = { familyId, remoteId: book.cloudBookId, localId: id, baseVersion: book.cloudVersion, mutationId: this.newId([]), kind: 'delete', book: null, localRevision: book.cloudLocalRevision + 1 };
+          if (existing) queue.splice(queue.indexOf(existing), 1, entry); else queue.push(entry);
+        }
+      }
+      state.cloudTrash ||= [];
+      state.cloudTrash.push({ trashId: this.newId([]), book: backupBook(book), familyId, deletedAt: this.now() });
+      if (state.cloudTrash.length > 100) state.cloudTrash.splice(0, state.cloudTrash.length - 100);
+      state.books.splice(state.books.indexOf(book), 1);
+      return true;
+    });
+  }
+
+  getCloudTrash(familyId) {
+    return this.transaction(false, (state) => (state.cloudTrash || []).filter((entry) => entry.familyId === familyId).map(({ trashId, book, deletedAt }) => ({ trashId, book, deletedAt })).reverse());
+  }
+
+  restoreCloudTrash(trashId, familyId) {
+    return this.transaction(true, (state) => {
+      const trash = state.cloudTrash || [];
+      const entry = trash.find((item) => item.trashId === trashId && item.familyId === familyId);
+      if (!entry) throw new Error('找不到這篇已刪除課文，可能已在另一個分頁還原。');
+      const id = this.newId([...state.books, ...(state.cloudRemoteVersions || []).map((item) => ({ id: item.remoteId }))]);
+      const book = { ...entry.book, id, updatedAt: this.now(), anchor: 0, lastReadAt: 0, cloudFamilyId: familyId, cloudBookId: id, cloudVersion: 0, cloudLocalRevision: 1 };
+      state.books.push(book);
+      cloudQueue(state).push({ familyId, remoteId: id, localId: id, baseVersion: 0, mutationId: this.newId([]), kind: 'put', book: cloudContents(book, id), localRevision: 1 });
+      trash.splice(trash.indexOf(entry), 1);
+      return book;
+    });
+  }
+
+  /** First prepared ciphertext wins, so retries keep the same IV and payload. */
+  prepareCloudMutation(familyId, remoteId, mutationId, envelope) {
+    return this.transaction(true, (state) => {
+      const entry = cloudQueue(state).find((item) => sameCloudEntry(item, familyId, remoteId) && item.mutationId === mutationId);
+      if (!entry) return null;
+      if (entry.kind === 'put' && !entry.envelope) entry.envelope = copy(envelope);
+      return entry;
+    });
+  }
+
+  acknowledgeCloudMutation(familyId, remoteId, mutationId, version) {
+    if (!cloudVersion(version) || version < 1) return Promise.reject(new Error('家庭課文版本格式不正確，已保留本機修改。'));
+    return this.transaction(true, (state) => {
+      const queue = cloudQueue(state);
+      const entry = queue.find((item) => sameCloudEntry(item, familyId, remoteId) && item.mutationId === mutationId);
+      if (!entry) return { ignored: true };
+      if (version !== entry.baseVersion + 1) throw new Error('家庭課文版本不相符，已保留本機修改。');
+      rememberCloudVersion(state, familyId, remoteId, version, entry.kind === 'delete');
+      const book = state.books.find((item) => item.id === entry.localId && item.cloudFamilyId === familyId && item.cloudBookId === remoteId);
+      if (book) book.cloudVersion = version;
+      if (entry.next) {
+        const next = { familyId, remoteId, localId: entry.localId, baseVersion: version, mutationId: this.newId([]), ...entry.next };
+        queue.splice(queue.indexOf(entry), 1, next);
+      } else queue.splice(queue.indexOf(entry), 1);
+      return { ignored: false, pending: Boolean(entry.next) };
+    });
+  }
+
+  /** A conflicting local edit becomes a separate lesson, keeping both texts. */
+  resolveCloudConflict(familyId, remoteId, mutationId) {
+    return this.transaction(true, (state) => {
+      const queue = cloudQueue(state);
+      const entry = queue.find((item) => sameCloudEntry(item, familyId, remoteId) && item.mutationId === mutationId);
+      if (!entry) return { ignored: true };
+      queue.splice(queue.indexOf(entry), 1);
+      const book = state.books.find((item) => item.id === entry.localId && item.cloudFamilyId === familyId && item.cloudBookId === remoteId);
+      if (!book) return { ignored: false, preserved: false };
+      const nextRemoteId = this.newId([...state.books, ...queue.map((item) => ({ id: item.remoteId }))]);
+      book.cloudBookId = nextRemoteId; book.cloudVersion = 0;
+      book.title = book.title.slice(0, 490) + '（保留修改）';
+      queue.push({ familyId, remoteId: nextRemoteId, localId: book.id, baseVersion: 0, mutationId: this.newId([]), kind: 'put', book: cloudContents(book, nextRemoteId), localRevision: book.cloudLocalRevision });
+      return { ignored: false, preserved: true, localId: book.id };
+    });
+  }
+
+  /** Remote rows never replace a lesson that still has a durable local intent. */
+  applyCloudSnapshot(input) {
+    let snapshot;
+    try {
+      if (!object(input) || !cloudId(input.id) || !Array.isArray(input.books) || !Array.isArray(input.deleted) || input.books.length + input.deleted.length > 500) throw new Error();
+      const seen = new Set();
+      const rows = input.books.map((row) => {
+        if (!object(row) || !cloudId(row.id) || !cloudVersion(row.version) || row.version < 1 || seen.has(row.id)) throw new Error();
+        seen.add(row.id);
+        const book = familyLibraryFrom({ id: input.id, revision: row.version, books: [row.book] }).books[0];
+        if (book.id !== row.id) throw new Error();
+        return { id: row.id, version: row.version, book };
+      });
+      const deleted = input.deleted.map((row) => {
+        if (!object(row) || !cloudId(row.id) || !cloudVersion(row.version) || row.version < 1 || seen.has(row.id)) throw new Error();
+        seen.add(row.id); return { id: row.id, version: row.version };
+      });
+      snapshot = { id: input.id, books: rows, deleted };
+    } catch { return Promise.reject(new Error('家庭課文資料格式不正確，原有內容已保留。')); }
+    return this.transaction(true, (state) => {
+      const queue = state.cloudOutbox || [];
+      const blocked = (id) => queue.some((entry) => sameCloudEntry(entry, snapshot.id, id));
+      const result = { added: 0, updated: 0, removed: 0 };
+      for (const row of snapshot.books) {
+        if (blocked(row.id)) continue;
+        const known = (state.cloudRemoteVersions || []).find((entry) => sameCloudEntry(entry, snapshot.id, row.id));
+        if (known && (known.version > row.version || (known.version === row.version && known.deleted))) continue;
+        const old = state.books.find((book) => book.cloudFamilyId === snapshot.id && book.cloudBookId === row.id);
+        if (old && old.cloudVersion >= row.version) continue;
+        const id = old?.id || (state.books.some((book) => book.id === row.id) ? this.newId(state.books) : row.id);
+        const book = { ...row.book, id, cloudFamilyId: snapshot.id, cloudBookId: row.id, cloudVersion: row.version, cloudLocalRevision: old?.cloudLocalRevision || 0, anchor: old?.text === row.book.text ? anchorFor(old.anchor, row.book.text) : 0, lastReadAt: old?.lastReadAt || 0 };
+        if (old) { state.books[state.books.indexOf(old)] = book; result.updated += 1; } else { state.books.push(book); result.added += 1; }
+        rememberCloudVersion(state, snapshot.id, row.id, row.version, false);
+      }
+      for (const row of snapshot.deleted) {
+        if (blocked(row.id)) continue;
+        const known = (state.cloudRemoteVersions || []).find((entry) => sameCloudEntry(entry, snapshot.id, row.id));
+        if (known && known.version > row.version) continue;
+        const index = state.books.findIndex((book) => book.cloudFamilyId === snapshot.id && book.cloudBookId === row.id);
+        if (index >= 0 && state.books[index].cloudVersion <= row.version) {
+          state.cloudTrash ||= [];
+          state.cloudTrash.push({ trashId: this.newId([]), book: backupBook(state.books[index]), familyId: snapshot.id, deletedAt: this.now() });
+          if (state.cloudTrash.length > 100) state.cloudTrash.splice(0, state.cloudTrash.length - 100);
+          state.books.splice(index, 1); result.removed += 1;
+        }
+        rememberCloudVersion(state, snapshot.id, row.id, row.version, true);
+      }
       return result;
     });
   }

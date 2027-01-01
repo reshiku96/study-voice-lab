@@ -18,7 +18,7 @@ const STATIC_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
-  ...['app.js', 'speech-utils.js', 'reader.js', 'storage.js', 'family-crypto.js', 'family-sync.js', 'text-normalization.js', 'qr-code.js', 'vendor/qrcode.mjs', 'sw.js'].map((name) => [`/${name}`, [name, 'text/javascript; charset=utf-8']]),
+  ...['app.js', 'speech-utils.js', 'reader.js', 'storage.js', 'family-crypto.js', 'family-sync.js', 'cloud-config.js', 'cloud-sync.js', 'cloud-crypto.js', 'text-normalization.js', 'qr-code.js', 'vendor/qrcode.mjs', 'sw.js'].map((name) => [`/${name}`, [name, 'text/javascript; charset=utf-8']]),
   ['/characters.svg', ['characters.svg', 'image/svg+xml']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
   ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json; charset=utf-8']],

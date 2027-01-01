@@ -88,3 +88,12 @@ test('confirmations, editor errors and voice refresh feedback are wired', () => 
   assert.match(html, /id="voice-status"[^>]*role="status"/);
   for (const required of ['store.inspectBackup(input)', 'store.importBackup(input)', 'dialog.showModal()', 'store.savePosition(id, anchor, expectedText)']) assert.ok(source.includes(required));
 });
+
+test('cloud UI keeps the ordinary save control and provides private family sharing', () => {
+  assert.match(html, /id="save-book"[^>]*>儲存<\/button>/);
+  assert.match(html, /id="cloud-pairing-details"[^>]*hidden/);
+  assert.match(html, /取得連結的人可以閱讀及修改家庭課文/);
+  assert.match(source, /family\.saveBook\(toSave, \{ expectedVersion: editorCloudVersion, expectedLocalRevision: editorLocalRevision \}\)/);
+  assert.match(source, /family\.deleteBook\(book\.id, \{ expectedVersion: book\.cloudVersion, expectedLocalRevision: book\.cloudLocalRevision \}\)/);
+  assert.doesNotMatch(html, /儲存並同步/);
+});

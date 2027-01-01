@@ -202,12 +202,18 @@ test('HTTP Host checks resist a different hostname and private files never serve
     request.once('error', reject); request.end();
   });
   assert.equal(wrongHost, 403);
-  for (const path of ['/.family-sync.json', '/.git/config', '/publish.py', '/manager-server.mjs', '/..%2f.family-sync.json', '/family-library.json']) {
+  for (const path of ['/.family-sync.json', '/.git/config', '/publish.py', '/manager-server.mjs', '/..%2f.family-sync.json', '/family-library.json', '/.cloud-family.json', '/.dev.vars', '/cloud-worker.mjs', '/cloud-schema.sql', '/wrangler.jsonc', '/build-cloud.mjs']) {
     const response = await fetch(base + path);
     assert.equal(response.status, 404, path);
   }
   assert.equal((await fetch(base + '/')).status, 200);
   assert.equal((await fetch(base + '/family-crypto.js')).status, 200);
+  for (const path of ['/cloud-config.js', '/cloud-sync.js', '/cloud-crypto.js']) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200, path);
+    assert.match(response.headers.get('Content-Type'), /javascript/);
+    if (path === '/cloud-config.js') assert.match(await response.text(), /CLOUD_ENABLED = false/);
+  }
   assert.equal((await fetch(base + '/qr-code.js')).status, 200);
   assert.equal((await fetch(base + '/vendor/qrcode.mjs')).status, 200);
   assert.equal((await fetch(base + '/vendor/qrcode-LICENSE.txt')).status, 404);

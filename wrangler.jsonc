@@ -1,0 +1,23 @@
+{
+  "name": "study-family",
+  "account_id": "c5ee491587daf586853658be33bb1276",
+  "main": "cloud-worker.mjs",
+  "compatibility_date": "2027-01-01",
+  "workers_dev": true,
+  "no_bundle": true,
+  "assets": {
+    "directory": "./cloud-dist",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none"
+  },
+  "d1_databases": [{
+    "binding": "LIBRARY_DB",
+    "database_name": "study-reading-family",
+    "database_id": "3637e208-5c12-4dc1-a869-34ffb01b4d01"
+  }],
+  "vars": {
+    "FAMILY_ID": "0cbbdd3d-e46e-459c-9ea8-1f0b24bbf2f7"
+  },
+  "observability": { "enabled": false }
+}

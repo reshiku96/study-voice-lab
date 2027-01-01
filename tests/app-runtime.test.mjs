@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import { startApp } from '../app.js';
+import { LibraryStore as RealLibraryStore } from '../storage.js';
+import { CloudSync as RealCloudSync } from '../cloud-sync.js';
+import { cloudKeyHash, createCloudPairingURL } from '../cloud-crypto.js';
+import { newFamilyKey, decryptLibrary } from '../family-crypto.js';
 
 // These fixtures exercise the real app's event handlers with controllable
 // storage promises. They do not emulate Safari layout, speech or downloads.
@@ -130,7 +135,7 @@ class Reader {
 }
 
 async function fixture(initialBooks = [], options = {}) {
-  const document = new Document(), store = new Store(initialBooks);
+  const document = new Document(), store = options.store || new Store(initialBooks);
   const environment = new Events();
   let timer = 0;
   Object.assign(environment, {
@@ -138,8 +143,14 @@ async function fixture(initialBooks = [], options = {}) {
     setTimeout() { return ++timer; }, clearTimeout() {},
     speechSynthesis: new Events(),
   });
+  Object.assign(environment, options.environment || {});
+  if (options.intervals) {
+    environment.intervals = new Map();
+    environment.setInterval = (callback, delay) => { const id = ++timer; environment.intervals.set(id, { callback, delay }); return id; };
+    environment.clearInterval = (id) => environment.intervals.delete(id);
+  }
   environment.speechSynthesis.getVoices = () => [];
-  const app = await startApp(document, environment, { LibraryStore: class { constructor() { return store; } }, ReaderController: Reader, ...(options.FamilySync ? { FamilySync: options.FamilySync } : {}) });
+  const app = await startApp(document, environment, { LibraryStore: class { constructor() { return store; } }, ReaderController: Reader, ...(options.FamilySync ? { FamilySync: options.FamilySync } : {}), ...(options.CloudSync ? { CloudSync: options.CloudSync } : {}) });
   const $ = (id) => document.getElementById(id);
   const click = async (id) => { $(id).click(); await settle(); };
   const cover = (index) => $('book-grid').children[index].children[0];
@@ -624,4 +635,335 @@ test('computer editing and restore controls stay locked while its management ser
   sync.current.emit({ connected: true, busy: false });
   await f.click('add-first');
   assert.equal(f.app.getView(), 'editor');
+});
+
+function cloudDouble(options = {}) {
+  let instance;
+  class Sync {
+    constructor(configuration) {
+      instance = this; this.options = configuration; this.saves = []; this.deletes = []; this.deleteExpectations = []; this.syncs = []; this.trash = clone(options.trash || []); this.restores = [];
+      this.state = { mode: 'cloud', connected: true, pending: false, busy: false, status: '家庭書架已連接。', pairingURL: 'https://family-reading.example/#family=family-one&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&access=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA', ...options.state };
+    }
+    emit(partial = {}) { Object.assign(this.state, partial); this.options.onStatus(this.state); }
+    async initialize() { this.emit(); if (options.initializeError) throw new Error(options.initializeError); }
+    canEdit(item) { return !item.familyId && (!item.cloudFamilyId || (this.state.connected && item.cloudFamilyId === 'family-one')); }
+    async saveBook(input, expected) {
+      this.saves.push({ input: clone(input), expected: clone(expected) });
+      if (options.save) return options.save(input, expected, this);
+      const saved = await this.options.store.saveBook(input);
+      const index = this.options.store.books.findIndex((item) => item.id === saved.id);
+      this.options.store.books[index] = { ...saved, cloudFamilyId: 'family-one', cloudBookId: saved.id, cloudVersion: 2, cloudLocalRevision: 2 };
+      this.emit({ pending: Boolean(options.pendingSave) });
+      return clone(this.options.store.books[index]);
+    }
+    async deleteBook(id, expected) { this.deletes.push(id); this.deleteExpectations.push(clone(expected)); await this.options.store.deleteBook(id); this.emit({ pending: Boolean(options.pendingDelete) }); }
+    async sync(input) { this.syncs.push(clone(input)); return { skipped: true }; }
+    async disconnect() { this.emit({ connected: false, pairingURL: undefined }); }
+    async listDeleted() { return clone(this.trash); }
+    async restoreDeleted(trashId) {
+      this.restores.push(trashId);
+      if (options.restore) return options.restore(trashId, this);
+      const index = this.trash.findIndex((entry) => entry.trashId === trashId);
+      const entry = this.trash[index];
+      const { id, ...content } = entry.book;
+      const restored = await this.saveBook(content, {});
+      this.trash.splice(index, 1);
+      return restored;
+    }
+  }
+  return { CloudSync: Sync, get current() { return instance; } };
+}
+
+test('cloud shelves use the ordinary save action without a publication panel', async () => {
+  const sync = cloudDouble();
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  assert.equal(f.$('manager-panel').hidden, true);
+  assert.equal(f.$('cloud-sharing').hidden, false);
+  assert.equal(f.$('cloud-pairing-details').hidden, true);
+  await f.click('add-first'); f.setEditor('家庭新增', '  手機加入的全文。\n保留段落。  ');
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(sync.current.saves.length, 1);
+  assert.equal(sync.current.saves[0].input.text, '  手機加入的全文。\n保留段落。  ');
+  assert.equal(f.app.getView(), 'shelf');
+  assert.equal(f.$('save-book').textContent, '儲存');
+  assert.match(f.$('shelf-storage-note').textContent, /全家共用/);
+  assert.doesNotMatch(f.$('shelf-storage-note').textContent, /發布|電腦/);
+});
+
+test('cloud shared lessons can be edited with the version observed by the editor', async () => {
+  const sync = cloudDouble();
+  const shared = { ...book('cloud-one'), cloudFamilyId: 'family-one', cloudBookId: 'source-one', cloudVersion: 7, cloudLocalRevision: 3 };
+  const f = await fixture([shared], { CloudSync: sync.CloudSync });
+  await f.click('edit-library');
+  assert.match(f.cover(0).getAttribute('aria-label'), /^編輯 /);
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'editor');
+  f.setEditor('家人修改', '平板修改後的全文。');
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(sync.current.saves.length, 1);
+  assert.deepEqual(sync.current.saves[0].expected, { expectedVersion: 7, expectedLocalRevision: 3 });
+  assert.equal(sync.current.saves[0].input.id, 'cloud-one');
+  assert.equal(f.store.books[0].text, '平板修改後的全文。');
+});
+
+test('cloud delete explains the family-wide change and uses the shared writer', async () => {
+  const sync = cloudDouble();
+  const shared = { ...book('cloud-delete'), cloudFamilyId: 'family-one', cloudBookId: 'source-delete', cloudVersion: 2, cloudLocalRevision: 2 };
+  const f = await fixture([shared], { CloudSync: sync.CloudSync });
+  await f.click('edit-library');
+  f.$('book-grid').children[0].children.find((element) => element.className === 'delete-book').click(); await settle();
+  assert.match(f.$('confirm-description').textContent, /家庭書架|其他裝置/);
+  f.$('confirm-dialog').close('cancel'); await settle();
+  assert.deepEqual(sync.current.deletes, []);
+  f.$('book-grid').children[0].children.find((element) => element.className === 'delete-book').click(); await settle();
+  f.$('confirm-dialog').close('accept'); await settle();
+  assert.deepEqual(sync.current.deletes, ['cloud-delete']);
+  assert.deepEqual(sync.current.deleteExpectations, [{ expectedVersion: 2, expectedLocalRevision: 2 }]);
+  assert.equal(f.store.books.length, 0);
+});
+
+test('a durable offline cloud save reports pending upload without losing the article', async () => {
+  const sync = cloudDouble({ pendingSave: true });
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  await f.click('add-first'); f.setEditor('離線草稿', '  暫時離線仍保留的全文。  ');
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'shelf');
+  assert.equal(f.store.books[0].text, '  暫時離線仍保留的全文。  ');
+  assert.match(f.$('app-message').textContent, /已儲存在這部裝置/);
+  assert.doesNotMatch(f.$('app-message').textContent, /失敗|已更新/);
+  assert.match(f.$('shelf-storage-note').textContent, /等待更新/);
+  assert.equal(f.$('editor-error').hidden, true);
+});
+
+test('cloud changes retain their input when durable local saving fails', async () => {
+  const sync = cloudDouble({ save: async () => { throw new Error('裝置空間不足，輸入仍在。'); } });
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  await f.click('add-first'); f.setEditor('保留輸入', '不能儲存時仍然完整的全文。');
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'editor');
+  assert.equal(f.$('book-text').value, '不能儲存時仍然完整的全文。');
+  assert.equal(f.$('editor-error').hidden, false);
+  assert.match(f.$('editor-error').textContent, /空間不足/);
+  assert.equal(f.$('save-book').disabled, false);
+});
+
+test('cloud sharing is revealed on demand and disconnect removes the visible link', async () => {
+  const sync = cloudDouble();
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  assert.equal(f.$('cloud-pairing-details').hidden, true);
+  await f.click('show-cloud-pairing');
+  assert.equal(f.$('cloud-pairing-details').hidden, false);
+  assert.equal(f.$('cloud-pairing-url').value, sync.current.state.pairingURL);
+  await sync.current.disconnect();
+  assert.equal(f.$('cloud-sharing').hidden, true);
+  assert.equal(f.$('cloud-pairing-details').hidden, true);
+  assert.equal(f.$('cloud-pairing-url').value, '');
+});
+
+test('cloud startup preserves standalone books and labels them as local', async () => {
+  const sync = cloudDouble();
+  const f = await fixture([book('original-local')], { CloudSync: sync.CloudSync });
+  assert.equal(sync.current.saves.length, 0);
+  assert.equal(sync.current.deletes.length, 0);
+  assert.equal(f.store.books[0].id, 'original-local');
+  assert.equal(f.$('book-grid').children[0].children.find((element) => element.className === 'family-book-label').textContent, '只在這部裝置');
+});
+
+test('cloud mode keeps legacy shared lessons read-only', async () => {
+  const sync = cloudDouble();
+  const legacy = { ...book('legacy'), familyId: 'legacy-family', sourceBookId: 'legacy-source' };
+  const f = await fixture([legacy], { CloudSync: sync.CloudSync });
+  await f.click('edit-library');
+  assert.match(f.cover(0).getAttribute('aria-label'), /^閱讀 /);
+  assert.equal(f.$('book-grid').children[0].children.some((element) => element.className === 'delete-book'), false);
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'reader');
+  assert.equal(sync.current.saves.length, 0);
+});
+
+test('cloud automatic updates wait while the user is reading and editing', async () => {
+  const sync = cloudDouble();
+  const f = await fixture([book('cloud-local')], { CloudSync: sync.CloudSync });
+  f.environment.dispatch('online'); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+  f.cover(0).click(); await settle();
+  f.environment.dispatch('pageshow'); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+  await f.click('reader-back');
+  const afterReturn = sync.current.syncs.length;
+  await f.click('edit-library'); f.cover(0).click(); await settle();
+  f.environment.dispatch('online'); await settle();
+  assert.equal(sync.current.syncs.length, afterReturn);
+  assert.equal(f.app.getView(), 'editor');
+});
+
+test('cloud shelf polling pauses in the background and is removed on destruction', async () => {
+  const sync = cloudDouble();
+  const f = await fixture([], { CloudSync: sync.CloudSync, intervals: true });
+  assert.equal(f.environment.intervals.size, 1);
+  const interval = [...f.environment.intervals.values()][0];
+  assert.equal(interval.delay, 30000);
+  f.document.visibilityState = 'hidden';
+  interval.callback(); await settle();
+  assert.equal(sync.current.syncs.length, 0);
+  f.document.visibilityState = 'visible';
+  interval.callback(); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+  f.app.destroy();
+  assert.equal(f.environment.intervals.size, 0);
+  interval.callback(); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+});
+
+test('an initial cloud connection locks adding until it succeeds or fails', async () => {
+  const sync = cloudDouble({ state: { connected: false } });
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  sync.current.emit({ connected: false, busy: true });
+  for (const id of ['add-first', 'add-book', 'edit-library']) assert.equal(f.$(id).disabled, true);
+  await f.click('add-first');
+  assert.equal(f.app.getView(), 'shelf');
+  sync.current.emit({ busy: false });
+  await f.click('add-first');
+  assert.equal(f.app.getView(), 'editor');
+});
+
+test('cloud settings can restore a locally retained deletion as a new shared lesson', async () => {
+  const removed = book('removed', '誤刪課文');
+  const sync = cloudDouble({ trash: [{ trashId: 'trash-one', book: removed, deletedAt: 10 }] });
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  await f.click('open-settings');
+  assert.equal(f.$('cloud-trash').hidden, false);
+  assert.equal(f.$('cloud-trash-empty').hidden, true);
+  const restore = f.$('cloud-trash-list').children[0].children[1];
+  assert.equal(restore.getAttribute('aria-label'), '還原 誤刪課文');
+  restore.click(); await settle();
+  assert.deepEqual(sync.current.restores, ['trash-one']);
+  assert.equal(f.store.books.length, 1);
+  assert.equal(f.store.books[0].title, removed.title);
+  assert.notEqual(f.store.books[0].id, removed.id);
+  assert.equal(f.$('cloud-trash-list').children.length, 0);
+  assert.equal(f.$('cloud-trash-empty').hidden, false);
+  assert.match(f.$('app-message').textContent, /已還原/);
+});
+
+test('cloud restoration prevents duplicate clicks and preserves its entry on failure', async () => {
+  const waiting = deferred();
+  const sync = cloudDouble({ trash: [{ trashId: 'trash-pending', book: book('removed'), deletedAt: 10 }], restore: () => waiting.promise });
+  const f = await fixture([], { CloudSync: sync.CloudSync });
+  await f.click('open-settings');
+  const restore = f.$('cloud-trash-list').children[0].children[1];
+  restore.click(); restore.click(); await settle();
+  assert.deepEqual(sync.current.restores, ['trash-pending']);
+  assert.equal(restore.disabled, true);
+  waiting.reject(new Error('裝置暫時未能儲存，刪除備份已保留。')); await settle();
+  assert.equal(f.$('cloud-trash-list').children.length, 1);
+  assert.equal(f.$('cloud-trash-list').children[0].children[1].disabled, false);
+  assert.match(f.$('app-message').textContent, /備份已保留/);
+});
+
+class IntegrationLibrary extends RealLibraryStore {
+  constructor() { super({ makeId: () => webcrypto.randomUUID() }); this.value = { version: 1, books: [], settings: {} }; this.tail = Promise.resolve(); }
+  async open() { return this; }
+  transaction(write, update) {
+    const task = this.tail.then(() => {
+      const value = clone(this.value), result = update(value);
+      if (write) this.value = value;
+      return clone(result);
+    });
+    this.tail = task.catch(() => {}); return task;
+  }
+}
+
+async function realCloudFixture() {
+  const familyId = webcrypto.randomUUID(), key = newFamilyKey(webcrypto), access = newFamilyKey(webcrypto);
+  const keyHash = await cloudKeyHash(key, webcrypto), rows = new Map(), mutations = new Map();
+  const link = createCloudPairingURL('https://family-ui.example/', { id: familyId, key, access });
+  const response = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const backend = { offline: false, rows,
+    async fetch(address, options = {}) {
+      if (backend.offline) throw new TypeError('offline');
+      if (options.headers?.Authorization !== 'Bearer ' + access) return response({}, 401);
+      const url = new URL(address);
+      if (url.pathname === '/api/family') return response({ id: familyId, keyHash, books: [...rows.values()].filter((row) => !row.deleted), deleted: [...rows.values()].filter((row) => row.deleted).map(({ id, version }) => ({ id, version })) });
+      const id = url.pathname.split('/').at(-1), body = JSON.parse(options.body);
+      if (mutations.has(body.mutationId)) return response(mutations.get(body.mutationId));
+      const existing = rows.get(id);
+      if ((existing?.version || 0) !== body.baseVersion) return response({}, 409);
+      const result = { id, version: body.baseVersion + 1, mutationId: body.mutationId, deleted: options.method === 'DELETE' };
+      rows.set(id, { id, version: result.version, ...(result.deleted ? { deleted: true } : { envelope: body.envelope }) });
+      mutations.set(body.mutationId, result); return response(result);
+    },
+  };
+  const device = async () => {
+    const location = new URL(link), metadata = { value: null, async get() { return clone(this.value); }, async set(value) { this.value = clone(value); }, async clear() { this.value = null; } };
+    class Client extends RealCloudSync { constructor(configuration) { super({ ...configuration, metadata }); } }
+    return fixture([], { store: new IntegrationLibrary(), CloudSync: Client, location, environment: { crypto: webcrypto, history: { replaceState(_state, _title, next) { location.href = new URL(next, location.href).href; } }, fetch: (url, options) => backend.fetch(url, options) } });
+  };
+  return { device, backend, key };
+}
+
+async function settleUntil(predicate) {
+  for (let attempt = 0; attempt < 2000; attempt += 1) { if (predicate()) return; await settle(); }
+  assert.fail('UI operation did not finish');
+}
+
+test('real cloud UI and storage share articles and preserve the reader when text changes', async () => {
+  const server = await realCloudFixture(), first = await server.device(), second = await server.device();
+  assert.equal(first.environment.location.hash, '');
+  assert.equal(first.app.family.state.connected, true);
+  await first.click('add-first'); first.setEditor('兩部裝置', '  第一版全文。\n\n保留段落。  ');
+  first.$('editor-form').dispatch('submit'); await settleUntil(() => first.app.getView() === 'shelf');
+  const initial = (await first.store.listBooks())[0];
+  assert.equal(initial.cloudVersion, 1);
+  assert.equal(JSON.stringify(server.backend.rows.get(initial.cloudBookId)).includes(initial.text), false);
+  await second.app.family.sync({ manual: true });
+  assert.equal((await second.store.listBooks())[0].text, initial.text);
+  first.cover(0).click(); await settle(); first.app.reader.turnPage(1); await first.app.flush();
+  await second.click('edit-library'); second.cover(0).click(); await settle();
+  second.setEditor('兩部裝置', '家人在另一部裝置修改的第二版全文。');
+  second.$('editor-form').dispatch('submit'); await settleUntil(() => second.app.getView() === 'shelf');
+  await first.app.family.sync({ manual: true }); await first.app.flush();
+  assert.equal(first.app.getView(), 'shelf');
+  assert.equal((await first.store.getBook(initial.id)).anchor, 0);
+  assert.equal((await first.store.getBook(initial.id)).text, '家人在另一部裝置修改的第二版全文。');
+  assert.match(first.$('app-message').textContent, /家庭課文已更新/);
+  const encrypted = server.backend.rows.get(initial.cloudBookId);
+  assert.equal((await decryptLibrary(encrypted.envelope, server.key, webcrypto)).books[0].text, (await first.store.getBook(initial.id)).text);
+});
+
+test('real cloud UI keeps an offline save and later restores a removed lesson as a new copy', async () => {
+  const server = await realCloudFixture(), f = await server.device();
+  server.backend.offline = true;
+  await f.click('add-first'); f.setEditor('離線和還原', '離線保存的完整文章。');
+  f.$('editor-form').dispatch('submit'); await settleUntil(() => f.app.getView() === 'shelf');
+  assert.equal(f.app.family.state.pending, true);
+  assert.match(f.$('app-message').textContent, /已儲存在這部裝置/);
+  server.backend.offline = false; await f.app.family.sync({ manual: true });
+  const original = (await f.store.listBooks())[0];
+  assert.equal(original.cloudVersion, 1);
+  await f.click('edit-library');
+  f.$('book-grid').children[0].children.find((element) => element.className === 'delete-book').click(); await settle();
+  f.$('confirm-dialog').close('accept'); await settleUntil(() => f.$('book-grid').children.length === 0);
+  await f.click('open-settings');
+  assert.equal(f.$('cloud-trash-list').children.length, 1);
+  f.$('cloud-trash-list').children[0].children[1].click();
+  await settleUntil(() => f.$('cloud-trash-list').children.length === 0);
+  const restored = (await f.store.listBooks())[0];
+  assert.equal(restored.text, original.text);
+  assert.notEqual(restored.cloudBookId, original.cloudBookId);
+  assert.equal(restored.cloudVersion, 1);
+  assert.equal(f.app.family.state.pending, false);
+});
+
+test('disconnect refreshes cloud shelf controls so retained lessons become read-only', async () => {
+  const sync = cloudDouble();
+  const shared = { ...book('disconnect-view'), cloudFamilyId: 'family-one', cloudBookId: 'source-disconnect', cloudVersion: 1, cloudLocalRevision: 1 };
+  const f = await fixture([shared], { CloudSync: sync.CloudSync });
+  await f.click('edit-library');
+  assert.match(f.cover(0).getAttribute('aria-label'), /^編輯 /);
+  await f.click('open-settings'); await f.click('disconnect-family');
+  f.$('confirm-dialog').close('accept'); await settle();
+  assert.match(f.cover(0).getAttribute('aria-label'), /^閱讀 /);
+  assert.equal(f.$('book-grid').children[0].children.some((element) => element.className === 'delete-book'), false);
+  assert.equal(f.store.books.length, 1);
 });

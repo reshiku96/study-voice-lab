@@ -1,13 +1,22 @@
 import { qrcode } from './vendor/qrcode.mjs';
-import { parsePairingHash } from './family-crypto.js';
+import { parsePairingHash, validateFamilyKey } from './family-crypto.js';
 
 /** The private link is encoded locally. Only numeric QR module paths enter SVG. */
-export function pairingQRCode(value) {
+export function pairingQRCode(value, { origin } = {}) {
   const invalid = () => new Error('未能產生配對二維碼，請使用電腦管理頁提供的完整連結。');
   if (typeof value !== 'string' || value.length > 1024) throw invalid();
   let url;
   try { url = new URL(value); } catch { throw invalid(); }
-  if (url.origin !== 'https://reshiku96.github.io' || url.pathname !== '/study-voice-lab/' || url.search || url.username || url.password || !parsePairingHash(url.hash)) throw invalid();
+  if (url.search || url.username || url.password) throw invalid();
+  if (origin !== undefined) {
+    let expected;
+    try { expected = new URL(origin); } catch { throw invalid(); }
+    const local = expected.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(expected.hostname);
+    if (expected.origin !== origin || (expected.protocol !== 'https:' && !local) || url.origin !== origin || url.pathname !== '/') throw invalid();
+    const fields = new URLSearchParams(url.hash.slice(1));
+    if ([...fields].length !== 3 || ['family', 'key', 'access'].some((name) => fields.getAll(name).length !== 1) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(fields.get('family') || '')) throw invalid();
+    try { validateFamilyKey(fields.get('key')); validateFamilyKey(fields.get('access')); } catch { throw invalid(); }
+  } else if (url.origin !== 'https://reshiku96.github.io' || url.pathname !== '/study-voice-lab/' || !parsePairingHash(url.hash)) throw invalid();
   const code = qrcode(0, 'M');
   code.addData(url.href, 'Byte');
   code.make();

@@ -61,3 +61,40 @@ test('the local QR bundle retains its pinned upstream identity and MIT license',
   assert.match(license, /Copyright \(c\) 2009 Kazuhiko Arase/);
   assert.match(license, /Permission is hereby granted/);
 });
+
+test('cloud pairing QR locally encodes all three fields for the exact allowed origin', () => {
+  const origin = 'https://family.example';
+  const cloud = origin + '/#family=family-test&key=' + 'A'.repeat(43) + '&access=' + 'B'.repeat(42) + 'A';
+  const svg = decode(pairingQRCode(cloud, { origin }));
+  const code = qrcode(0, 'M'); code.addData(cloud, 'Byte'); code.make();
+  const count = code.getModuleCount(), extent = count + 8;
+  assert.ok(svg.includes(`viewBox="0 0 ${extent} ${extent}"`));
+  const cells = new Set(Array.from(svg.matchAll(/M([0-9]+),([0-9]+)h1v1h-1z/g), ([, x, y]) => x + ',' + y));
+  for (let row = 0; row < count; row++) for (let column = 0; column < count; column++) assert.equal(cells.has((column + 4) + ',' + (row + 4)), code.isDark(row, column));
+  assert.ok(!svg.includes('family-test')); assert.ok(!svg.includes('access')); assert.ok(!svg.includes('A'.repeat(43)));
+  assert.ok(!/<(?:script|image|foreignObject)|(?:href|onload|onclick)=|https:\/\//i.test(svg));
+  assert.throws(() => pairingQRCode(cloud), 'cloud links require explicit same-origin validation');
+});
+
+test('cloud pairing QR rejects other origins, extra fields and malformed access secrets', () => {
+  const origin = 'https://family.example';
+  const cloud = origin + '/#family=family-test&key=' + 'A'.repeat(43) + '&access=' + 'B'.repeat(42) + 'A';
+  for (const invalid of [
+    cloud.replace('family.example', 'unrelated.example'), cloud.replace('https:', 'http:'),
+    cloud.replace('/#', '/nested/#'), cloud.replace('/#', '/?redirect=elsewhere#'),
+    cloud.replace('https://', 'https://user:password@'), cloud + '&extra=1', cloud + '&key=' + 'A'.repeat(43),
+    cloud + '&access=' + 'A'.repeat(43), cloud.replace('&access=', '&token='), cloud.slice(0, -1),
+    cloud.replace('family-test', '../secrets'), cloud.replace('family-test', '%3Cscript%3E'),
+  ]) assert.throws(() => pairingQRCode(invalid, { origin }), invalid);
+  for (const invalidOrigin of ['http://family.example', origin + '/', origin + '/nested', 'data:text/html,test', null, {}]) assert.throws(() => pairingQRCode(cloud, { origin: invalidOrigin }));
+});
+
+test('cloud pairing QR permits loopback development origins and rejects remote HTTP', () => {
+  for (const origin of ['http://127.0.0.1:4173', 'http://localhost:4173', 'http://[::1]:4173']) {
+    const cloud = origin + '/#family=family-test&key=' + 'A'.repeat(43) + '&access=' + 'A'.repeat(43);
+    assert.ok(pairingQRCode(cloud, { origin }).startsWith('data:image/svg+xml'));
+  }
+  const origin = 'http://192.168.1.2:4173';
+  const cloud = origin + '/#family=family-test&key=' + 'A'.repeat(43) + '&access=' + 'A'.repeat(43);
+  assert.throws(() => pairingQRCode(cloud, { origin }));
+});

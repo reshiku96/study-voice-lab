@@ -11,3 +11,9 @@ qr-test-*/
 .family-sync.json.tmp-*
 .family-sync.lock
 .pages-head.tmp-*
+.cloudflare-tools/
+.npm-cache/
+.wrangler/
+.cloudflare-private/
+cloud-dist/
+.dev.vars

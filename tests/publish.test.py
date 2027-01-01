@@ -3,7 +3,9 @@ import base64
 from contextlib import ExitStack, redirect_stdout
 import importlib.util
 import io
+import posixpath
 from pathlib import Path
+import re
 import unittest
 from unittest import mock
 
@@ -70,10 +72,26 @@ class ReleaseFixture(unittest.TestCase):
 
 
 class PrepareTests(ReleaseFixture):
+    def test_release_manifest_covers_every_browser_module_import(self):
+        pending = ['app.js']
+        inspected = set()
+        while pending:
+            name = pending.pop()
+            if name in inspected:
+                continue
+            inspected.add(name)
+            self.assertIn(name, publisher.FILES, 'Missing browser module ' + name)
+            source = (PROJECT / name).read_text(encoding='utf-8')
+            for dependency in re.findall(r'''(?:import|export)\s[^;]*?from\s*['"](\.[^'"]+)['"]''', source):
+                pending.append(posixpath.normpath(posixpath.join(posixpath.dirname(name), dependency)))
+        self.assertTrue({'cloud-config.js', 'cloud-sync.js', 'cloud-crypto.js'}.issubset(inspected))
+        self.assertIn('CLOUD_ENABLED = false', (PROJECT / 'cloud-config.js').read_text(encoding='utf-8'))
+
     def test_release_manifest_contains_reader_and_all_artwork(self):
         required = {'reader.js', 'storage.js', 'characters.svg', 'touch-icon.png',
                     'icon-192.png', 'icon-512.png', 'family-crypto.js',
-                    'family-sync.js', 'text-normalization.js', 'qr-code.js', 'vendor/qrcode.mjs'}
+                    'family-sync.js', 'cloud-config.js', 'cloud-sync.js', 'cloud-crypto.js',
+                    'text-normalization.js', 'qr-code.js', 'vendor/qrcode.mjs'}
         self.assertTrue(required.issubset(publisher.FILES))
         self.assertEqual(set(publisher.BINARY_FILES),
                          {'touch-icon.png', 'icon-192.png', 'icon-512.png'})
@@ -87,10 +105,13 @@ class PrepareTests(ReleaseFixture):
                     'tests/family-crypto.test.mjs', 'tests/family-sync.test.mjs',
                     'tests/manager-server.test.mjs', 'tests/text-normalization.test.mjs',
                     'vendor/qrcode-LICENSE.txt', 'tests/qr-code.test.mjs',
+                    'build-cloud.mjs', 'cloud-worker.mjs', 'cloud-schema.sql', 'wrangler.jsonc',
+                    'tests/cloud-storage.test.mjs', 'tests/cloud-sync.test.mjs', 'tests/cloud-worker.test.mjs', 'tests/build-cloud.test.mjs', 'tests/server.test.mjs',
                     'tests/publish.test.py'}
         self.assertTrue(required.issubset(publisher.FILES))
         self.assertNotIn('.pages-head', publisher.FILES)
-        for name in ['.family-sync.json', '.family-sync.lock', 'family-library.json']:
+        for name in ['.family-sync.json', '.family-sync.lock', 'family-library.json', '.cloud-family.json', '.cloud-family-private.json',
+                     '.dev.vars', '.env', '.wrangler', 'cloud-dist']:
             self.assertNotIn(name, publisher.FILES)
         for name in publisher.FILES:
             self.assertNotIn('test-results', name)
@@ -122,6 +143,9 @@ class PrepareTests(ReleaseFixture):
         (self.root / '.family-sync.json.tmp-private').write_bytes(b'PRIVATE TEMPORARY KEY')
         (self.root / '.family-sync.lock').write_bytes(b'private lock metadata')
         (self.root / 'family-library.json').write_bytes(b'not source-release data')
+        (self.root / '.cloud-family.json').write_bytes(b'PRIVATE CLOUD FAMILY KEY')
+        (self.root / '.cloud-family-private.json').write_bytes(b'PRIVATE CLOUD FAMILY LINK')
+        (self.root / '.dev.vars').write_bytes(b'PRIVATE CLOUDFLARE SECRET')
         self.assertEqual(publisher.prepare(), original)
         self.assertFalse(any(b'PRIVATE' in content for content in original[0].values()))
 

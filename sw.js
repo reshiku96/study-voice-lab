@@ -1,7 +1,7 @@
 "use strict";
 
 // Keep the scope in the cache key: GitHub Pages repositories share an origin.
-const CACHE_NAMESPACE = "study-voice-lab-v9463597032809201651";
+const CACHE_NAMESPACE = "study-voice-lab-v4257041794886338268";
 const SCOPE_URL = new URL(self.registration.scope);
 const SCOPE_SUFFIX = `::${SCOPE_URL.href}`;
 const CACHE_NAME = `${CACHE_NAMESPACE}${SCOPE_SUFFIX}`;
@@ -15,6 +15,9 @@ const APP_SHELL = [
   "storage.js",
   "family-crypto.js",
   "family-sync.js",
+  "cloud-config.js",
+  "cloud-sync.js",
+  "cloud-crypto.js",
   "text-normalization.js",
   "qr-code.js",
   "vendor/qrcode.mjs",
@@ -33,7 +36,7 @@ self.addEventListener("install", (event) => {
       const cache = await caches.open(CACHE_NAME);
       // File names stay the same across releases. Bypass the HTTP cache during
       // installation so old responses cannot populate the new offline cache.
-      await cache.addAll(APP_SHELL.map((url) => new Request(url, { cache: "reload" })));
+      await cache.addAll(APP_SHELL.map((url) => new Request(url, { cache: "reload", redirect: "error" })));
       await self.skipWaiting();
     })(),
   );
@@ -69,7 +72,13 @@ self.addEventListener("fetch", (event) => {
       (async () => {
         const cache = await caches.open(CACHE_NAME);
         // The reading library has one entry page, also used when offline.
-        return (await cache.match(INDEX_URL)) || fetch(request);
+        const cached = await cache.match(INDEX_URL);
+        // Older hosts may have cached a followed index.html redirect. A
+        // navigation cannot consume that response with redirect mode manual.
+        if (cached?.redirected) return new Response(cached.body, {
+          status: cached.status, statusText: cached.statusText, headers: cached.headers,
+        });
+        return cached || fetch(request);
       })(),
     );
     return;
