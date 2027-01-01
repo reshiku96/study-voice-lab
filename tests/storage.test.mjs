@@ -230,3 +230,272 @@ test('invalid or unavailable storage never reports a successful save', async () 
   await assert.rejects(store.saveBook({ id: 'gone', title: '不存在', text: '內容。' }), /找不到/);
   assert.deepEqual(await store.listBooks(), []);
 });
+
+const familyBook = (id, changes = {}) => ({ id, title: '家庭課文', text: '第一句，第二句。', character: 'shelly', createdAt: 50, updatedAt: 60, ...changes });
+
+test('family sync adds its own books without replacing local books with colliding IDs or matching text', async () => {
+  const { store } = fixture(); await store.open();
+  const local = await store.saveBook({ title: '本機', text: '第一句，第二句。' });
+  await store.savePosition(local.id, 4);
+  await store.saveSettings({ language: 'cmn', rate: 0.6 });
+  assert.equal(await store.getFamilyRevision('family-a'), null);
+  assert.deepEqual(await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook(local.id)] }), { added: 1, updated: 0, removed: 0, total: 2, revision: 1, unchanged: false });
+  const books = await store.listBooks();
+  assert.equal(books[0].id, local.id);
+  assert.equal(books[0].anchor, 4);
+  assert.equal(books[0].familyId, undefined);
+  assert.notEqual(books[1].id, local.id);
+  assert.equal(books[1].familyId, 'family-a');
+  assert.equal(books[1].sourceBookId, local.id);
+  assert.equal(books[1].anchor, 0);
+  assert.equal(books[1].lastReadAt, 0);
+  assert.equal(await store.getFamilyRevision('family-a'), 1);
+  assert.equal((await store.getSettings()).rate, 0.6);
+  assert.equal((await store.getSettings()).language, 'cmn');
+});
+
+test('family updates preserve device reading position for identical text and reset only changed text', async () => {
+  const { store, options } = fixture(); await store.open();
+  const original = familyBook('source-a', { text: '　花兒開了。\n\n小鳥飛來了。', originalText: '　花兒開了。\n\n小鳥飛來了撃。' });
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [original] });
+  const first = (await store.listBooks())[0];
+  const read = await store.savePosition(first.id, 9);
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 2, books: [{ ...original, title: '新標題', character: 'astro', updatedAt: 70 }] });
+  let updated = await store.getBook(first.id);
+  assert.equal(updated.id, first.id);
+  assert.equal(updated.title, '新標題');
+  assert.equal(updated.character, 'astro');
+  assert.equal(updated.text, original.text);
+  assert.equal(updated.originalText, original.originalText);
+  assert.equal(updated.anchor, 9);
+  assert.equal(updated.lastReadAt, read.lastReadAt);
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 3, books: [{ ...original, text: '全新的文章。', originalText: undefined, updatedAt: 80 }] });
+  updated = await store.getBook(first.id);
+  assert.equal(updated.anchor, 0);
+  assert.equal(updated.lastReadAt, read.lastReadAt);
+  assert.equal(updated.originalText, undefined);
+  store.close();
+  const reopened = await new LibraryStore(options).open();
+  assert.deepEqual(await reopened.getBook(first.id), updated);
+  assert.equal(await reopened.getFamilyRevision('family-a'), 3);
+});
+
+test('sync deletion is restricted to the current family and revision rollback cannot resurrect books', async () => {
+  const { store } = fixture(); await store.open();
+  const local = await store.saveBook({ title: '保留本機', text: '本機內容。' });
+  await store.applyFamilyLibrary({ id: 'family-b', revision: 5, books: [familyBook('same-source')] });
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook('same-source'), familyBook('remove-me', { text: '稍後刪除。' })] });
+  const first = await store.listBooks();
+  const otherFamily = first.find((book) => book.familyId === 'family-b');
+  assert.deepEqual(await store.applyFamilyLibrary({ id: 'family-a', revision: 2, books: [] }), { added: 0, updated: 0, removed: 2, total: 2, revision: 2, unchanged: false });
+  assert.deepEqual(await store.listBooks(), [await store.getBook(local.id), otherFamily]);
+  await assert.rejects(store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook('remove-me')] }), /版本較舊/);
+  assert.equal((await store.listBooks()).length, 2);
+  assert.equal(await store.getFamilyRevision('family-b'), 5);
+});
+
+test('repeating the same family revision is idempotent and cannot change local reading position', async () => {
+  const { store } = fixture(); await store.open();
+  const library = { id: 'family-a', revision: 0, books: [familyBook('source-a')] };
+  await store.applyFamilyLibrary(library);
+  const book = (await store.listBooks())[0];
+  await store.savePosition(book.id, 5);
+  assert.deepEqual(await store.applyFamilyLibrary(library), { added: 0, updated: 0, removed: 0, total: 1, revision: 0, unchanged: true });
+  assert.equal((await store.getBook(book.id)).anchor, 5);
+  await store.applyFamilyLibrary({ ...library, books: [] });
+  assert.equal((await store.listBooks()).length, 1);
+});
+
+test('ordinary editing and deletion cannot mutate shared lessons while reading positions remain device-local', async () => {
+  const { store } = fixture(); await store.open();
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook('source-a')] });
+  const shared = (await store.listBooks())[0];
+  await assert.rejects(store.saveBook({ ...shared, title: '非法修改' }), /電腦修改/);
+  await assert.rejects(store.deleteBook(shared.id), /電腦刪除/);
+  assert.deepEqual(await store.getBook(shared.id), shared);
+  assert.equal((await store.savePosition(shared.id, 3)).anchor, 3);
+  const local = await store.saveBook({ title: '本機', text: '自由管理。', familyId: 'family-a', sourceBookId: 'spoof' });
+  assert.equal(local.familyId, undefined);
+  assert.equal(await store.deleteBook(local.id), true);
+});
+
+test('family validation finishes before writes and rejects duplicate source IDs atomically', async () => {
+  const { store, indexedDB } = fixture(); await store.open();
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook('source-a')] });
+  const before = await store.listBooks();
+  const writes = indexedDB.writes;
+  const invalid = [
+    null, { id: 'family-a', revision: -1, books: [] },
+    { id: 'family-a', revision: Number.MAX_SAFE_INTEGER + 1, books: [] },
+    { id: 'family-a', revision: 2, books: [familyBook('dup'), familyBook('dup')] },
+    { id: '', revision: 2, books: [] },
+    { id: 'bad\nfamily', revision: 2, books: [] },
+    { id: 'family-a', revision: 2, books: [familyBook('a', { text: '。。' })] },
+    { id: 'family-a', revision: 2, books: [familyBook('a', { character: 'unknown' })] },
+    { id: 'family-a', revision: 2, books: [familyBook('a', { updatedAt: NaN })] },
+    { id: 'family-a', revision: 2, books: [familyBook('a', { originalText: {} })] },
+  ];
+  for (const input of invalid) await assert.rejects(store.applyFamilyLibrary(input), /格式不正確/);
+  assert.equal(indexedDB.writes, writes);
+  assert.deepEqual(await store.listBooks(), before);
+  assert.equal(await store.getFamilyRevision('family-a'), 1);
+});
+
+test('failed family sync rolls back additions, replacements, deletions and revision together', async () => {
+  const { store, indexedDB } = fixture(); await store.open();
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook('a'), familyBook('b')] });
+  const before = await store.listBooks();
+  indexedDB.failNextWrite = true;
+  await assert.rejects(store.applyFamilyLibrary({ id: 'family-a', revision: 2, books: [familyBook('a', { text: '更新的文字。' }), familyBook('c')] }), /未能保存課文/);
+  assert.deepEqual(await store.listBooks(), before);
+  assert.equal(await store.getFamilyRevision('family-a'), 1);
+});
+
+test('simultaneous sync and position saves remain atomic', async () => {
+  const { store, options } = fixture(); await store.open();
+  const other = await new LibraryStore(options).open();
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [familyBook('a')] });
+  const book = (await store.listBooks())[0];
+  await Promise.all([
+    store.savePosition(book.id, 6),
+    other.applyFamilyLibrary({ id: 'family-a', revision: 2, books: [familyBook('a', { title: '新標題' }), familyBook('b')] }),
+  ]);
+  assert.equal((await store.getBook(book.id)).anchor, 6);
+  assert.equal((await store.getBook(book.id)).title, '新標題');
+  assert.equal((await store.listBooks()).length, 2);
+});
+
+test('backups keep shared lesson content while excluding sync ownership, family revisions and private settings', async () => {
+  const { store } = fixture(); await store.open();
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 4, books: [familyBook('a', { originalText: '第一句，第二句撃。' })] });
+  await store.saveSettings({ familyKey: 'must-not-export', pairing: { key: 'must-not-export' } });
+  const backup = await store.exportBackup();
+  assert.equal(backup.books[0].familyId, undefined);
+  assert.equal(backup.books[0].sourceBookId, undefined);
+  assert.equal(backup.familyLibraries, undefined);
+  assert.equal(backup.settings.familyKey, undefined);
+  assert.equal(backup.settings.pairing, undefined);
+  assert.equal(backup.books[0].originalText, '第一句，第二句撃。');
+  backup.books[0].familyId = 'malicious-owner';
+  backup.books[0].sourceBookId = 'malicious-source';
+  backup.familyLibraries = [{ id: 'malicious-owner', revision: 999 }];
+  const other = await fixture().store.open();
+  await other.importBackup(backup);
+  const restored = (await other.listBooks())[0];
+  assert.equal(restored.familyId, undefined);
+  assert.equal(restored.sourceBookId, undefined);
+  assert.equal(restored.originalText, backup.books[0].originalText);
+  assert.equal(await other.getFamilyRevision('malicious-owner'), null);
+  await other.saveBook({ ...restored, title: '可以管理的本機副本' });
+  assert.equal(await other.deleteBook(restored.id), true);
+});
+
+test('normalization originals survive unchanged edits and backups with explicit restoration support', async () => {
+  const { store } = fixture(); await store.open();
+  const book = await store.saveBook({ title: '原字', text: '打擊。', originalText: '打撃。' });
+  assert.equal(book.originalText, '打撃。');
+  const renamed = await store.saveBook({ id: book.id, title: '新標題', text: book.text });
+  assert.equal(renamed.originalText, book.originalText);
+  const backup = await store.exportBackup();
+  assert.equal(store.inspectBackup(backup).books[0].originalText, '打撃。');
+  await assert.rejects(store.saveBook({ id: book.id, title: '壞原字', text: book.text, originalText: {} }), /原字格式/);
+  assert.equal((await store.getBook(book.id)).title, '新標題');
+  const restored = await store.saveBook({ id: book.id, title: '原字', text: '打撃。', originalText: null });
+  assert.equal(restored.originalText, undefined);
+  const equal = await store.saveBook({ title: '相同', text: '打擊。', originalText: '打擊。' });
+  assert.equal(equal.originalText, undefined);
+  const second = await store.saveBook({ title: '另改', text: '打擊。', originalText: '打撃。' });
+  const edited = await store.saveBook({ id: second.id, title: '另改', text: '家長改了內容。' });
+  assert.equal(edited.originalText, undefined);
+});
+
+test('the separate manager library hydrates atomically and preserves positions only for unchanged IDs and text', async () => {
+  const { store } = fixture(); await store.open();
+  const local = await store.saveBook({ title: '舊草稿', text: '原有草稿。' });
+  await store.savePosition(local.id, 3);
+  const incoming = [familyBook(local.id, { text: local.text, title: '遠端標題' }), familyBook('new-book', { text: '打擊。', originalText: '打撃。' })];
+  const books = await store.replaceManagerLibrary({ books: incoming });
+  assert.equal(books.length, 2);
+  assert.equal(books[0].anchor, 3);
+  assert.equal(books[0].title, '遠端標題');
+  assert.equal(books[1].anchor, 0);
+  assert.equal(books[1].originalText, '打撃。');
+  assert.equal(books[1].familyId, undefined);
+  assert.equal(books[1].sourceBookId, undefined);
+  const changed = await store.replaceManagerLibrary({ books: [{ ...incoming[0], text: '新的內容。', anchor: 999, familyId: 'ignored' }] });
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].anchor, 0);
+  assert.equal(changed[0].familyId, undefined);
+  assert.equal(await store.getBook('new-book'), null);
+  assert.equal((await store.saveBook({ ...changed[0], title: '可以繼續編輯' })).title, '可以繼續編輯');
+});
+
+test('manager hydration validation and write failure preserve the complete draft', async () => {
+  const { store, indexedDB } = fixture(); await store.open();
+  const book = await store.saveBook({ title: '草稿', text: '請保留。' });
+  const before = await store.listBooks();
+  for (const input of [null, {}, { books: [familyBook('duplicate'), familyBook('duplicate')] }, { books: [familyBook('valid'), { id: 'broken' }] }]) {
+    await assert.rejects(store.replaceManagerLibrary(input), /格式不正確/);
+    assert.deepEqual(await store.listBooks(), before);
+  }
+  indexedDB.failNextWrite = true;
+  await assert.rejects(store.replaceManagerLibrary({ books: [] }), /未能保存課文/);
+  assert.deepEqual(await store.getBook(book.id), book);
+});
+
+test('manager hydration compares its expected draft inside the same transaction and preserves concurrent edits', async () => {
+  const { store, options } = fixture(); await store.open();
+  const other = await new LibraryStore(options).open();
+  const original = await store.saveBook({ title: '初始草稿', text: '原有文字。' });
+  const expectedBooks = await store.listBooks();
+  const saved = await other.saveBook({ id: original.id, title: '另一分頁已改', text: original.text });
+  await assert.rejects(store.replaceManagerLibrary({ books: [familyBook('remote')], expectedBooks }), /載入期間已有修改/);
+  assert.deepEqual(await store.listBooks(), [saved]);
+  const empty = [];
+  await assert.rejects(store.replaceManagerLibrary({ books: [], expectedBooks: empty }), /草稿已保留/);
+  assert.deepEqual(await store.listBooks(), [saved]);
+});
+
+test('manager hydration expected draft comparison ignores reading positions and device-only fields', async () => {
+  const { store } = fixture(); await store.open();
+  const book = await store.saveBook({ title: '草稿', text: '原有的完整文字。', originalText: '原有的完整文字撃。' });
+  const expectedBooks = await store.listBooks();
+  expectedBooks[0].anchor = 0; expectedBooks[0].lastReadAt = 0;
+  expectedBooks[0].familyId = 'ignored-metadata'; expectedBooks[0].sourceBookId = 'ignored-source';
+  await store.savePosition(book.id, 4);
+  const hydrated = await store.replaceManagerLibrary({ books: [familyBook(book.id, { text: book.text, title: '遠端標題' })], expectedBooks });
+  assert.equal(hydrated[0].title, '遠端標題');
+  assert.equal(hydrated[0].anchor, 4);
+  assert.equal(hydrated[0].familyId, undefined);
+});
+
+test('manager hydration expected draft comparison includes originals, timestamps, order and deletions', async () => {
+  const { store } = fixture(); await store.open();
+  const first = await store.saveBook({ title: '一', text: '第一篇。', originalText: '第一篇撃。' });
+  await store.saveBook({ title: '二', text: '第二篇。' });
+  const current = await store.listBooks();
+  const variants = [
+    current.map((book) => book.id === first.id ? { ...book, originalText: '另一份原字。' } : book),
+    current.map((book) => book.id === first.id ? { ...book, updatedAt: book.updatedAt + 1 } : book),
+    [...current].reverse(),
+    current.slice(0, 1),
+  ];
+  for (const expectedBooks of variants) {
+    await assert.rejects(store.replaceManagerLibrary({ books: [], expectedBooks }), /草稿已保留/);
+    assert.deepEqual(await store.listBooks(), current);
+  }
+  for (const expectedBooks of [null, {}, [null]]) await assert.rejects(store.replaceManagerLibrary({ books: [], expectedBooks }), /格式不正確/);
+});
+
+test('a late old-text position save cannot replace the zero anchor of a newly synced lesson', async () => {
+  const { store } = fixture(); await store.open();
+  const old = familyBook('source-a', { text: '這是舊版課文，孩子正在閱讀。' });
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 1, books: [old] });
+  const book = (await store.listBooks())[0];
+  assert.equal((await store.savePosition(book.id, 7, old.text)).anchor, 7);
+  await store.applyFamilyLibrary({ id: 'family-a', revision: 2, books: [{ ...old, text: '新版課文，從頭讀。' }] });
+  assert.equal(await store.savePosition(book.id, 7, old.text), null);
+  assert.equal((await store.getBook(book.id)).anchor, 0);
+  assert.equal((await store.savePosition(book.id, 3, '新版課文，從頭讀。')).anchor, 3);
+  assert.equal((await store.savePosition(book.id, 4)).anchor, 4);
+});

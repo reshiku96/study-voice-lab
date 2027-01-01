@@ -5,3 +5,16 @@
 @media(max-width:380px){.logo{display:none}.font-tools .ctrl{min-width:41px;padding:8px}.reader-header{gap:5px}.segmented button{padding:7px 6px}.page-buddy svg{width:30px;height:30px}.shelf-header h1{font-size:23px}.shelf-header .tools{gap:5px}.shelf-header .ctrl{padding:7px 9px}}
 @media(max-height:560px) and (min-width:600px){body{padding-top:8px;padding-bottom:8px}.reading-sheet{height:calc(100dvh - 16px);min-height:340px}.reader-header{padding-top:7px;padding-bottom:7px}.reading-sheet>h2{padding:9px 7% 3px;font-size:20px}.speech-status{min-height:51px;padding-top:4px;padding-bottom:4px}.reader-footer{padding-top:5px;padding-bottom:7px}.page-buddy svg{width:35px;height:35px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}.book{transition:none}}
+/* Parent controls share the shelf's paper and wood palette. */
+.manager-panel{max-width:850px;margin:0 auto 22px;padding:20px 24px;border:1px solid #d9bc8d;border-radius:20px;background:#fff8e9;box-shadow:0 5px 0 #e7d5b8;text-align:left}
+.manager-panel h2{margin:0;font-size:1.25rem;color:#684c35}
+.manager-panel p{margin:8px 0 14px;line-height:1.65}
+.manager-panel .tools{flex-wrap:wrap;gap:9px}
+.pairing-details{margin-top:16px;border-top:1px dashed #cdb48b;padding-top:12px}
+.pairing-qr{display:block;width:232px;height:232px;max-width:100%;background:white;border:1px solid #e2d4bd;border-radius:12px;margin:8px auto 15px;image-rendering:pixelated}
+.pairing-details input,#family-link{display:block;width:100%;box-sizing:border-box;margin:8px 0 12px;font-size:16px;padding:12px;border:1px solid #cbb38f;border-radius:10px;background:#fffdf6;color:#534333}
+.family-book-label{display:block;text-align:center;font-size:13px;color:#7b624a;margin-top:8px}
+.text-cleanup{padding:12px 0 2px}.text-cleanup .tools{flex-wrap:wrap;gap:10px}
+#normalization-changes{max-height:35vh;overflow:auto;padding-left:26px;line-height:2;font-size:20px}
+#normalization-dialog .dialog-actions{flex-wrap:wrap}
+@media(max-width:700px){.manager-panel{padding:16px}.shelf-header .tools{gap:5px}.shelf-header .ctrl{padding:9px 10px}#shelf-sync{font-size:13px}.family-book-label{font-size:12px}}

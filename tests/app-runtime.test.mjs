@@ -72,7 +72,7 @@ class Document {
       element.hidden = /\bhidden(?:[\s>])/.test(match[0]);
       this.ids.set(element.id, element); this.body.append(element);
     }
-    for (const id of ['editor-back', 'save-book', 'book-title', 'book-text', 'import-text', 'character-picker']) this.getElementById('editor-view').append(this.getElementById(id));
+    for (const id of ['editor-back', 'save-book', 'book-title', 'book-text', 'import-text', 'character-picker', 'check-text', 'restore-original']) this.getElementById('editor-view').append(this.getElementById(id));
     this.getElementById('reader-buddy').append(this.createElement('use'));
     this.languages = ['yue', 'cmn'].map((language) => {
       const button = this.createElement('button'); button.dataset.language = language; return button;
@@ -86,7 +86,7 @@ class Document {
 
 class Store {
   constructor(initialBooks = []) {
-    this.books = clone(initialBooks); this.preferences = preferences(); this.positions = [];
+    this.books = clone(initialBooks); this.preferences = preferences(); this.positions = []; this.positionAttempts = [];
     this.saves = []; this.imports = []; this.nextId = 0;
   }
   async open() { return this; }
@@ -100,9 +100,11 @@ class Store {
     if (index < 0) this.books.push(saved); else this.books[index] = saved;
     return clone(saved);
   }
-  async savePosition(id, anchor) {
-    this.positions.push({ id, anchor });
+  async savePosition(id, anchor, expectedText) {
+    this.positionAttempts.push({ id, anchor, expectedText });
     const item = this.books.find((item) => item.id === id);
+    if (item && typeof expectedText === 'string' && item.text !== expectedText) return null;
+    this.positions.push({ id, anchor });
     if (item) { item.anchor = anchor; item.lastReadAt = 10; }
     return clone(item || null);
   }
@@ -127,22 +129,55 @@ class Reader {
   destroy() { this.close(); }
 }
 
-async function fixture(initialBooks = []) {
+async function fixture(initialBooks = [], options = {}) {
   const document = new Document(), store = new Store(initialBooks);
   const environment = new Events();
   let timer = 0;
   Object.assign(environment, {
-    navigator: { onLine: true }, location: { reload() {} }, scrollTo() {},
+    navigator: { onLine: true }, location: options.location || { reload() {} }, scrollTo() {},
     setTimeout() { return ++timer; }, clearTimeout() {},
     speechSynthesis: new Events(),
   });
   environment.speechSynthesis.getVoices = () => [];
-  const app = await startApp(document, environment, { LibraryStore: class { constructor() { return store; } }, ReaderController: Reader });
+  const app = await startApp(document, environment, { LibraryStore: class { constructor() { return store; } }, ReaderController: Reader, ...(options.FamilySync ? { FamilySync: options.FamilySync } : {}) });
   const $ = (id) => document.getElementById(id);
   const click = async (id) => { $(id).click(); await settle(); };
   const cover = (index) => $('book-grid').children[index].children[0];
   const setEditor = (title = '自己的課文', text = '  完整課文，保留文字。\n') => { $('book-title').value = title; $('book-text').value = text; };
   return { app, store, document, environment, $, click, cover, setEditor };
+}
+
+function familyDouble(options = {}) {
+  let instance;
+  class Sync {
+    constructor(configuration) {
+      instance = this; this.options = configuration; this.publishes = []; this.drafts = []; this.reloads = 0; this.syncs = [];
+      this.state = { mode: 'manager', id: 'home-family', connected: true, pending: false, conflict: false, busy: false, revision: 1, status: '課文已與上次發布一致。', pairingURL: 'https://reshiku96.github.io/study-voice-lab/#family=home-family&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ...options.state };
+    }
+    emit(partial = {}) { Object.assign(this.state, partial); this.options.onStatus(this.state); }
+    async initialize() {
+      this.emit();
+      if (options.hydrate) { this.options.store.books = clone(options.hydrate); await this.options.onLibrary(); }
+      if (options.initializeError) throw new Error(options.initializeError);
+    }
+    async markDraft(books) { this.drafts.push(clone(books)); this.emit({ pending: true, status: '有本機修改，準備好後按「發布到 iPad」。' }); }
+    async publish(books) {
+      this.publishes.push(clone(books)); this.emit({ busy: true });
+      try {
+        const result = options.publish ? await options.publish(books) : { revision: 2 };
+        this.emit({ pending: false, revision: result.revision, status: '已發布，iPad 現在可以更新課文。' });
+        return result;
+      } catch (error) { this.emit({ pending: true, status: error.message }); throw error; }
+      finally { this.emit({ busy: false }); }
+    }
+    async reloadManager() {
+      this.reloads += 1;
+      if (options.reloadBooks) this.options.store.books = clone(options.reloadBooks);
+      this.emit({ pending: false, conflict: false }); await this.options.onLibrary();
+    }
+    async sync(input) { this.syncs.push(clone(input)); return { skipped: true }; }
+  }
+  return { FamilySync: Sync, get current() { return instance; } };
 }
 
 test('startup binds the empty formal shelf without creating a lesson', async () => {
@@ -322,4 +357,271 @@ test('invalid restore reports its error without invoking the import transaction'
   assert.deepEqual(f.store.books.map((item) => item.id), ['a']);
   assert.equal(f.$('app-message').hidden, false);
   assert.match(f.$('app-message').className, /error/);
+});
+
+test('character cleanup previews its exact change and preserves an undo copy when saved', async () => {
+  const f = await fixture();
+  const original = '  今天打撃，\r\n\r\n第二次打撃。𠮷😀  ';
+  await f.click('add-first'); f.setEditor('手打課文', original);
+  await f.click('check-text');
+  assert.equal(f.$('normalization-dialog').open, true);
+  assert.deepEqual(f.$('normalization-changes').children.map((item) => item.textContent), ['撃 → 擊（2 處）']);
+  assert.equal(f.$('book-text').value, original, 'preview does not alter the typed article');
+  f.$('normalization-dialog').close('apply'); await settle();
+  const normalized = original.replaceAll('撃', '擊');
+  assert.equal(f.$('book-text').value, normalized);
+  assert.equal(f.$('restore-original').hidden, false);
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'shelf');
+  assert.equal(f.store.saves.length, 1);
+  assert.equal(f.store.saves[0].text, normalized);
+  assert.equal(f.store.saves[0].originalText, original);
+});
+
+test('cancelling cleanup leaves every typed character intact without saving', async () => {
+  const f = await fixture();
+  const original = '　未改動的撃字。\n\n\t𠮷 撃  ';
+  await f.click('add-first'); f.setEditor('保留手打', original);
+  await f.click('check-text');
+  f.$('normalization-dialog').close('cancel'); await settle();
+  assert.equal(f.$('book-text').value, original);
+  assert.equal(f.$('book-title').value, '保留手打');
+  assert.equal(f.$('restore-original').hidden, true);
+  assert.equal(f.store.saves.length, 0);
+  assert.equal(f.app.getView(), 'editor');
+});
+
+test('the save-time preview can be cancelled and then saved with its original characters', async () => {
+  const f = await fixture();
+  const original = '  保留撃字。\r\n下一段仍然完整。  ';
+  await f.click('add-first'); f.setEditor('原樣保存', original);
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(f.$('normalization-dialog').open, true);
+  f.$('normalization-dialog').close('cancel'); await settle();
+  assert.equal(f.store.saves.length, 0);
+  assert.equal(f.$('book-text').value, original);
+  f.$('editor-form').dispatch('submit'); await settle();
+  f.$('normalization-dialog').close('keep'); await settle();
+  assert.equal(f.store.saves.length, 1);
+  assert.equal(f.store.saves[0].text, original);
+  assert.equal(f.store.saves[0].originalText, null);
+  assert.equal(f.app.getView(), 'shelf');
+});
+
+test('adopting cleanup from the save-time preview saves the reviewed text once', async () => {
+  const f = await fixture();
+  await f.click('add-first'); f.setEditor('整理並儲存', '打撃。');
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(f.$('normalization-dialog').open, true);
+  f.$('normalization-dialog').close('apply'); await settle();
+  assert.equal(f.store.saves.length, 1);
+  assert.equal(f.store.saves[0].text, '打擊。');
+  assert.equal(f.store.saves[0].originalText, '打撃。');
+});
+
+test('a reopened normalized lesson retains its original text and can explicitly restore it', async () => {
+  const original = '  打撃。\n原來的段落。  ';
+  const saved = { ...book('normalized'), text: '  打擊。\n原來的段落。  ', originalText: original };
+  const f = await fixture([saved]);
+  await f.click('edit-library'); f.cover(0).click(); await settle();
+  assert.equal(f.$('restore-original').hidden, false);
+  assert.equal(f.$('book-text').value, saved.text);
+  await f.click('restore-original');
+  assert.equal(f.$('confirm-dialog').open, true);
+  f.$('confirm-dialog').close('cancel'); await settle();
+  assert.equal(f.$('book-text').value, saved.text);
+  await f.click('restore-original'); f.$('confirm-dialog').close('accept'); await settle();
+  assert.equal(f.$('book-text').value, original);
+  assert.equal(f.$('restore-original').hidden, true);
+  f.$('editor-form').dispatch('submit'); await settle();
+  f.$('normalization-dialog').close('keep'); await settle();
+  assert.equal(f.store.saves[0].text, original);
+  assert.equal(f.store.saves[0].originalText, null);
+});
+
+test('a changed article cannot be overwritten by an older cleanup preview', async () => {
+  const f = await fixture();
+  await f.click('add-first'); f.setEditor('持續手打', '原來打撃。');
+  await f.click('check-text');
+  f.$('book-text').value = '預覽後繼續輸入的撃字。';
+  f.$('normalization-dialog').close('apply'); await settle();
+  assert.equal(f.$('book-text').value, '預覽後繼續輸入的撃字。');
+  assert.equal(f.$('restore-original').hidden, true);
+  assert.equal(f.store.saves.length, 0);
+});
+
+test('shared lessons stay readable and have no delete button in shelf editing mode', async () => {
+  const shared = { ...book('shared'), familyId: 'home-family', sourceBookId: 'source-one' };
+  const f = await fixture([shared, book('local')]);
+  await f.click('edit-library');
+  const sharedSlot = f.$('book-grid').children[0];
+  const localSlot = f.$('book-grid').children[1];
+  assert.equal(sharedSlot.children.some((item) => item.className === 'delete-book'), false);
+  assert.equal(localSlot.children.some((item) => item.className === 'delete-book'), true);
+  assert.match(f.cover(0).getAttribute('aria-label'), /^閱讀 /);
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'reader');
+  assert.equal(f.app.reader.opened.at(-1).id, shared.id);
+  assert.equal(f.store.saves.length, 0);
+});
+
+test('two immediate save submissions cannot write the same lesson twice', async () => {
+  const f = await fixture(), pending = deferred();
+  await f.click('add-first'); f.setEditor('快速儲存', '手打的完整全文。');
+  let writes = 0;
+  f.store.saveBook = async () => { writes += 1; await pending.promise; return book('saved'); };
+  f.$('editor-form').dispatch('submit');
+  f.$('editor-form').dispatch('submit');
+  await settle();
+  assert.equal(writes, 1);
+  pending.resolve(); await settle();
+});
+
+test('the computer manager hydrates its published shelf and exposes one-time pairing', async () => {
+  const sync = familyDouble({ hydrate: [book('published')] });
+  const f = await fixture([], { FamilySync: sync.FamilySync, location: new URL('http://127.0.0.1:4174/') });
+  assert.equal(f.app.family, sync.current);
+  assert.equal(f.$('manager-panel').hidden, false);
+  assert.equal(f.$('family-settings').hidden, true);
+  assert.equal(f.$('publish-family').disabled, false);
+  assert.equal(f.$('empty-shelf').hidden, true);
+  assert.equal(f.$('book-grid').children.length, 1);
+  assert.match(f.cover(0).getAttribute('aria-label'), /published/);
+  assert.equal(f.$('pairing-url').value, sync.current.state.pairingURL);
+  assert.equal(f.$('pairing-details').hidden, true);
+  await f.click('show-pairing');
+  assert.equal(f.$('pairing-details').hidden, false);
+});
+
+test('saving in computer management marks a draft without automatically publishing it', async () => {
+  const sync = familyDouble();
+  const f = await fixture([], { FamilySync: sync.FamilySync, location: new URL('http://127.0.0.1:4174/') });
+  const original = '  電腦整理的完整課文。\n\n保留段落。  ';
+  await f.click('add-first'); f.setEditor('電腦課文', original);
+  f.$('editor-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'shelf');
+  assert.equal(sync.current.drafts.length, 1);
+  assert.equal(sync.current.drafts[0][0].text, original);
+  assert.equal(sync.current.publishes.length, 0);
+  assert.equal(sync.current.state.pending, true);
+  assert.match(f.$('manager-status').textContent, /本機修改/);
+  assert.match(f.$('shelf-storage-note').textContent, /草稿/);
+});
+
+test('a failed computer publish leaves saved input intact and restores management controls', async () => {
+  const waiting = deferred();
+  const sync = familyDouble({ state: { pending: true }, publish: () => waiting.promise });
+  const original = '  手打課文，發布失敗也要保留。\r\n第二段。  ';
+  const f = await fixture([{ ...book('draft'), title: '我的草稿', text: original }], { FamilySync: sync.FamilySync, location: new URL('http://127.0.0.1:4174/') });
+  await f.click('publish-family');
+  assert.equal(sync.current.publishes.length, 1);
+  for (const id of ['publish-family', 'edit-library', 'add-first', 'add-book']) assert.equal(f.$(id).disabled, true, id);
+  await f.click('publish-family');
+  assert.equal(sync.current.publishes.length, 1);
+  waiting.reject(new Error('暫時連不上 GitHub，草稿已保留。')); await settle();
+  assert.equal(f.app.getView(), 'shelf');
+  assert.equal(f.store.books[0].text, original);
+  assert.equal(f.$('edit-library').disabled, false);
+  assert.equal(f.$('publish-family').disabled, false);
+  assert.equal(sync.current.state.pending, true);
+  assert.match(f.$('app-message').textContent, /草稿已保留/);
+  await f.click('edit-library'); f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'editor');
+  assert.equal(f.$('book-title').value, '我的草稿');
+  assert.equal(f.$('book-text').value, original);
+});
+
+test('a successful computer publish sends saved lessons once and clears the pending indicator', async () => {
+  const sync = familyDouble({ state: { pending: true } });
+  const f = await fixture([book('draft')], { FamilySync: sync.FamilySync, location: new URL('http://127.0.0.1:4174/') });
+  await f.click('publish-family');
+  assert.equal(sync.current.publishes.length, 1);
+  assert.equal(sync.current.publishes[0][0].id, 'draft');
+  assert.equal(sync.current.state.pending, false);
+  assert.equal(f.$('publish-family').disabled, false);
+  assert.match(f.$('app-message').textContent, /已發布/);
+});
+
+test('reloading published computer lessons needs confirmation and cancellation retains drafts', async () => {
+  const sync = familyDouble({ state: { pending: true }, reloadBooks: [book('published-new')] });
+  const f = await fixture([book('draft')], { FamilySync: sync.FamilySync, location: new URL('http://127.0.0.1:4174/') });
+  await f.click('reload-family');
+  assert.equal(f.$('confirm-dialog').open, true);
+  f.$('confirm-dialog').close('cancel'); await settle();
+  assert.equal(sync.current.reloads, 0);
+  assert.equal(f.store.books[0].id, 'draft');
+  await f.click('reload-family'); f.$('confirm-dialog').close('accept'); await settle();
+  assert.equal(sync.current.reloads, 1);
+  assert.equal(f.store.books[0].id, 'published-new');
+  assert.match(f.cover(0).getAttribute('aria-label'), /published-new/);
+});
+
+test('a family refresh with unchanged reading text keeps the current reader open', async () => {
+  const sync = familyDouble({ state: { mode: 'reader', pairingURL: undefined } });
+  const f = await fixture([book('reading')], { FamilySync: sync.FamilySync });
+  f.cover(0).click(); await settle();
+  const opened = f.app.reader.opened.length;
+  await sync.current.options.onLibrary();
+  assert.equal(f.app.getView(), 'reader');
+  assert.equal(f.app.reader.opened.length, opened);
+  assert.equal(f.app.reader.book.id, 'reading');
+  f.store.books[0].text = '電腦已更改這篇課文。';
+  await sync.current.options.onLibrary();
+  assert.equal(f.app.getView(), 'shelf');
+  assert.match(f.$('app-message').textContent, /家庭課文已更新/);
+});
+
+test('automatic family updates wait while the user is reading or editing', async () => {
+  const sync = familyDouble({ state: { mode: 'reader', pairingURL: undefined } });
+  const f = await fixture([book('local')], { FamilySync: sync.FamilySync });
+  f.environment.dispatch('online'); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+  f.cover(0).click(); await settle();
+  f.environment.dispatch('pageshow'); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+  await f.click('reader-back'); await f.click('edit-library'); f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'editor');
+  f.environment.dispatch('online'); await settle();
+  assert.equal(sync.current.syncs.length, 1);
+});
+
+test('a failed family startup still leaves existing local lessons readable', async () => {
+  const sync = familyDouble({ state: { mode: 'reader', pairingURL: undefined }, initializeError: '暫時離線，課文已保留。' });
+  const f = await fixture([book('offline-local')], { FamilySync: sync.FamilySync });
+  assert.equal(f.$('app').getAttribute('aria-busy'), 'false');
+  assert.match(f.$('app-message').textContent, /暫時離線/);
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'reader');
+  assert.equal(f.app.reader.opened.at(-1).id, 'offline-local');
+});
+
+test('an old reader position cannot overwrite the start of newly synced text', async () => {
+  const sync = familyDouble({ state: { mode: 'reader', pairingURL: undefined } });
+  const initial = { ...book('shared-reading'), familyId: 'family-one', sourceBookId: 'source-one' };
+  const f = await fixture([initial], { FamilySync: sync.FamilySync });
+  f.cover(0).click(); await settle(); await f.app.flush();
+  const gate = deferred(), entered = deferred();
+  const savePosition = f.store.savePosition.bind(f.store);
+  f.store.savePosition = async (id, anchor, expectedText) => {
+    entered.resolve(); await gate.promise;
+    return savePosition(id, anchor, expectedText);
+  };
+  f.app.reader.turnPage(1); await entered.promise;
+  f.store.books[0] = { ...f.store.books[0], text: '電腦剛剛更新的完整全文。', anchor: 0 };
+  const refreshed = sync.current.options.onLibrary();
+  gate.resolve(); await refreshed; await f.app.flush();
+  assert.equal(f.store.books[0].anchor, 0);
+  assert.equal(f.store.positionAttempts.at(-1).expectedText, initial.text);
+  assert.equal(f.app.getView(), 'shelf');
+});
+
+test('computer editing and restore controls stay locked while its management service is busy', async () => {
+  const sync = familyDouble({ state: { connected: false, busy: true } });
+  const f = await fixture([], { FamilySync: sync.FamilySync, location: new URL('http://127.0.0.1:4174/') });
+  for (const id of ['edit-library', 'add-first', 'add-book', 'restore-backup']) assert.equal(f.$(id).disabled, true, id);
+  await f.click('add-first');
+  assert.equal(f.app.getView(), 'shelf');
+  sync.current.emit({ connected: true, busy: false });
+  await f.click('add-first');
+  assert.equal(f.app.getView(), 'editor');
 });

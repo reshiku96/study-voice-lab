@@ -15,11 +15,17 @@ REPO = f'{OWNER}/study-voice-lab'
 TARGET = f'/repos/{REPO}'
 SOURCE = {'branch': 'main', 'path': '/'}
 FILES = ('index.html', 'app.js', 'styles.css', 'speech-utils.js', 'reader.js', 'storage.js',
+         'family-crypto.js', 'family-sync.js', 'text-normalization.js',
+         'qr-code.js', 'vendor/qrcode.mjs', 'vendor/qrcode-LICENSE.txt',
          'characters.svg', 'manifest.webmanifest', 'icon.svg', 'touch-icon.png',
          'icon-192.png', 'icon-512.png', 'sw.js', '.nojekyll',
-         'README.md', 'PLAN.md', 'package.json', 'server.mjs', 'publish.py', '.gitignore',
+         'README.md', 'PLAN.md', 'package.json', 'server.mjs', 'manager-server.mjs', 'manager-credential.py',
+         '管理課文.cmd', 'publish.py', '.gitignore',
          'tests/app.test.mjs', 'tests/app-runtime.test.mjs', 'tests/reader.test.mjs',
          'tests/storage.test.mjs', 'tests/speech-utils.test.mjs', 'tests/sw.test.mjs',
+         'tests/family-crypto.test.mjs', 'tests/family-sync.test.mjs',
+         'tests/manager-server.test.mjs', 'tests/text-normalization.test.mjs',
+         'tests/qr-code.test.mjs',
          'tests/publish.test.py')
 BINARY_FILES = frozenset(('touch-icon.png', 'icon-192.png', 'icon-512.png'))
 LAST_RELEASE = ROOT / '.pages-head'
@@ -103,6 +109,9 @@ def publish(files, message):
         else:
             entry['content'] = files[name].decode('utf-8')
         entries.append(entry)
+    # Keep the current remote tree so a source release preserves the separately
+    # published encrypted family-library.json. Local family settings are never
+    # read, uploaded, or used to replace that remote data file.
     tree = gh(TARGET + '/git/trees', 'POST', {'base_tree': base, 'tree': entries})
     if tree['sha'] != base:
         identity = {'name': OWNER, 'email': f"{details['owner']['id']}+{OWNER}@users.noreply.github.com"}

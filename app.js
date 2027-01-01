@@ -1,6 +1,9 @@
 import { LibraryStore } from './storage.js';
 import { ReaderController, localVoices, chooseLocalVoice, voiceKey } from './reader.js';
 import { splitSentences } from './speech-utils.js';
+import { FamilySync, isManagerLocation } from './family-sync.js';
+import { normalizeLessonText } from './text-normalization.js';
+import { pairingQRCode } from './qr-code.js';
 
 export const characters = Object.freeze(['pebble', 'dandy', 'astro', 'sprout', 'shelly', 'vee']);
 export function shelfSlice(books, requestedPage = 0) {
@@ -27,12 +30,15 @@ export async function startApp(document, environment = window, dependencies = {}
   const $ = (id) => document.getElementById(id);
   const Store = dependencies.LibraryStore || LibraryStore;
   const Reader = dependencies.ReaderController || ReaderController;
-  const store = new Store({ indexedDB: environment.indexedDB });
+  const managerMode = isManagerLocation(environment.location);
+  const store = new Store({ indexedDB: environment.indexedDB, ...(managerMode ? { databaseName: 'study-reading-manager' } : {}) });
   let books = [], prefs, shelfPage = 0, editing = false, view = 'shelf';
   let editorId = null, chosenCharacter = 'dandy', originalEditor = null, currentReaderId = null;
   let positionQueue = Promise.resolve(), settingsQueue = Promise.resolve(), messageTimer;
   let registration, updateReady = false, voiceTimer, destroyed = false;
   let savingEditor = false, navigationVersion = 0, editorVersion = 0;
+  let normalizationOriginal = null, family, publishing = false, checkingEditor = false, familyStarting = managerMode;
+  const managementLocked = () => managerMode && (familyStarting || publishing || family?.state.busy);
   const message = (text, error = false) => {
     const box = $('app-message');
     environment.clearTimeout(messageTimer);
@@ -48,7 +54,7 @@ export async function startApp(document, environment = window, dependencies = {}
   const confirmation = (title, description, action = '確定') => new Promise((resolve) => {
     const dialog = $('confirm-dialog');
     // A late file read must not replace a decision already on screen.
-    if (dialog.open) { resolve(false); return; }
+    if (dialog.open || $('normalization-dialog').open) { resolve(false); return; }
     $('confirm-title').textContent = title;
     $('confirm-description').textContent = description;
     $('confirm-accept').textContent = action;
@@ -56,7 +62,7 @@ export async function startApp(document, environment = window, dependencies = {}
     dialog.addEventListener('close', () => resolve(dialog.returnValue === 'accept'), { once: true });
     dialog.showModal();
   });
-  const editorValue = () => ({ title: $('book-title').value, text: $('book-text').value, character: chosenCharacter });
+  const editorValue = () => ({ title: $('book-title').value, text: $('book-text').value, character: chosenCharacter, originalText: normalizationOriginal });
   const dirty = () => view === 'editor' && originalEditor && editorChanged(originalEditor, editorValue());
   const svg = (name, className = '') => {
     const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -75,7 +81,8 @@ export async function startApp(document, environment = window, dependencies = {}
       if (!id) return;
       const cached = books.find((book) => book.id === id);
       if (cached) { cached.anchor = anchor; cached.lastReadAt = Date.now(); }
-      positionQueue = positionQueue.then(() => store.savePosition(id, anchor)).catch(report);
+      const expectedText = cached?.text;
+      positionQueue = positionQueue.then(() => store.savePosition(id, anchor, expectedText)).catch(report);
     },
     onStatus(text, state) {
       $('reader-status').textContent = text;
@@ -85,6 +92,80 @@ export async function startApp(document, environment = window, dependencies = {}
       $('stop-reading').disabled = !state.speaking;
     },
   });
+  function renderFamily(state = family?.state) {
+    if (!state) return;
+    const manager = state.mode === 'manager';
+    $('manager-panel').hidden = !manager;
+    $('family-settings').hidden = manager;
+    $('manager-status').textContent = state.status;
+    $('family-status').textContent = state.status;
+    $('publish-family').disabled = !state.connected || state.busy || state.conflict || publishing;
+    $('show-pairing').disabled = !state.pairingURL;
+    $('reload-family').disabled = familyStarting || state.busy || publishing;
+    if (manager) {
+      for (const id of ['edit-library', 'add-first', 'add-book', 'restore-backup']) $(id).disabled = managementLocked();
+    }
+    if (state.pairingURL && $('pairing-url').value !== state.pairingURL) {
+      $('pairing-url').value = state.pairingURL;
+      $('pairing-qr').src = pairingQRCode(state.pairingURL);
+    }
+    $('connect-family-form').hidden = state.connected;
+    $('connect-family').disabled = state.busy;
+    $('sync-family').hidden = !state.connected || manager;
+    $('sync-family').disabled = state.busy;
+    $('shelf-sync').hidden = !state.connected || manager;
+    $('shelf-sync').disabled = state.busy;
+    $('disconnect-family').hidden = !state.connected || manager;
+    $('disconnect-family').disabled = state.busy;
+    $('shelf-storage-note').textContent = manager
+      ? '這裏儲存的是電腦草稿。完成整理後，按「發布到 iPad」。'
+      : state.connected ? '家庭課文會從電腦更新，已下載的課文可離線閱讀。' : '課文保存在這部裝置，記得定期備份。';
+  }
+  const Sync = dependencies.FamilySync || FamilySync;
+  if (dependencies.FamilySync || typeof environment.fetch === 'function') family = new Sync({
+    environment, store, onStatus: renderFamily,
+    async onLibrary() {
+      if (destroyed) return;
+      await positionQueue;
+      if (view === 'reader') {
+        const navigation = navigationVersion, readingId = currentReaderId;
+        const before = books.find((book) => book.id === currentReaderId);
+        const after = await store.getBook(readingId);
+        if (view === 'reader' && navigation === navigationVersion && readingId === currentReaderId && (!after || before?.text !== after.text)) {
+          currentReaderId = null; reader.close(); showView('shelf');
+          message('家庭課文已更新，請重新選擇課文繼續閱讀。');
+        }
+      }
+      await reloadLibrary(); renderShelf();
+    },
+  });
+  async function changedDraft() { if (managerMode && family) await family.markDraft(await store.listBooks()); }
+  async function checkText(forSave = false) {
+    const version = editorVersion, text = $('book-text').value;
+    const preview = normalizeLessonText(text);
+    if (!preview.changes.length) { $('normalization-note').textContent = '未找到這個版本可整理的字元，原文已保留。'; return true; }
+    const dialog = $('normalization-dialog');
+    if (dialog.open || $('confirm-dialog').open) return false;
+    $('normalization-changes').replaceChildren(...preview.changes.map((change) => {
+      const item = document.createElement('li');
+      item.textContent = change.kind === 'nfc' ? '統一 Unicode 等價字元' : `${change.before} → ${change.after}（${change.count} 處）`;
+      return item;
+    }));
+    dialog.returnValue = 'cancel';
+    const choice = await new Promise((resolve) => {
+      dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }); dialog.showModal();
+    });
+    if (view !== 'editor' || editorVersion !== version || $('book-text').value !== text) return false;
+    if (choice === 'apply') {
+      normalizationOriginal ??= text;
+      $('book-text').value = preview.normalized;
+      $('restore-original').hidden = false;
+      $('normalization-note').textContent = '已採用整理。原文會隨課文保存，隨時可以還原。';
+      return true;
+    }
+    if (choice === 'keep') $('normalization-note').textContent = '已保留原樣。';
+    return forSave && choice === 'keep';
+  }
   function showView(name) {
     navigationVersion += 1;
     if (view === 'reader' && name !== 'reader') { reader.close(); currentReaderId = null; }
@@ -113,14 +194,14 @@ export async function startApp(document, environment = window, dependencies = {}
     $('add-book').hidden = !editing || !books.length;
     $('edit-library').textContent = editing ? '✓ 完成' : '✎ 編輯';
     $('edit-library').setAttribute('aria-pressed', String(editing));
-    $('shelf-hint').textContent = books.length ? (editing ? '點封面修改課文，也可以加入新的故事。' : '選一本喜歡的，開始今天的閱讀。') : '歡迎來到你的閱讀角落。';
+    $('shelf-hint').textContent = books.length ? (editing ? '點封面修改本機課文。家庭課文請在電腦管理。' : '選一本喜歡的，開始今天的閱讀。') : '歡迎來到你的閱讀角落。';
     const nodes = slice.books.map((book) => {
       const slot = document.createElement('div');
       slot.className = 'book-slot';
       const button = document.createElement('button');
       button.className = 'book';
       button.dataset.bookId = book.id;
-      button.setAttribute('aria-label', (editing ? '編輯 ' : '閱讀 ') + book.title);
+      button.setAttribute('aria-label', (editing && !book.familyId ? '編輯 ' : '閱讀 ') + book.title);
       const paper = document.createElement('span'); paper.className = 'book-pages';
       const front = document.createElement('span'); front.className = 'book-front';
       const title = document.createElement('span'); title.className = 'book-title' + (Array.from(book.title).length > 7 ? ' long' : ''); title.textContent = book.title;
@@ -129,16 +210,19 @@ export async function startApp(document, environment = window, dependencies = {}
       if (recent?.id === book.id && recent.lastReadAt) {
         const mark = document.createElement('span'); mark.className = 'last-read'; mark.textContent = '★ 上次閱讀'; button.append(mark);
       }
-      button.addEventListener('click', () => (editing ? openEditor(book) : openBook(book.id)).catch(report));
+      button.addEventListener('click', () => (editing && !book.familyId ? openEditor(book) : openBook(book.id)).catch(report));
       slot.append(button);
-      if (editing) {
+      if (book.familyId) { const label = document.createElement('span'); label.className = 'family-book-label'; label.textContent = '家庭課文'; slot.append(label); }
+      if (editing && !book.familyId) {
         const remove = document.createElement('button'); remove.className = 'delete-book'; remove.textContent = '×';
         remove.setAttribute('aria-label', '刪除 ' + book.title);
         remove.addEventListener('click', async () => {
           try {
+            if (managementLocked()) return;
             if (!await confirmation('刪除這篇課文？', `「${book.title}」會從這部裝置的書架移除。`, '刪除')) return;
             await positionQueue;
             await store.deleteBook(book.id);
+            await changedDraft();
             await reloadLibrary(); renderShelf(); message('已刪除課文。');
           } catch (error) { report(error); }
         });
@@ -176,11 +260,15 @@ export async function startApp(document, environment = window, dependencies = {}
     }));
   }
   async function openEditor(book = null) {
+    if (publishing || managementLocked() || book?.familyId) return;
     editorVersion += 1;
     editorId = book?.id || null;
     chosenCharacter = book?.character || characters[books.length % characters.length];
     $('book-title').value = book?.title || '';
     $('book-text').value = book?.text || '';
+    normalizationOriginal = book?.originalText ?? null;
+    $('restore-original').hidden = !normalizationOriginal;
+    $('normalization-note').textContent = normalizationOriginal ? '已保存整理前原文，可以還原。' : '整理前會顯示改動，段落及空白會保留。';
     originalEditor = editorValue();
     $('editor-heading').textContent = book ? '編輯課文' : '加入課文';
     $('editor-error').hidden = true;
@@ -200,7 +288,7 @@ export async function startApp(document, environment = window, dependencies = {}
     $('reader-buddy').hidden = !prefs.showBuddy;
     showView('reader'); renderPreferences();
     reader.open(book, prefs);
-    positionQueue = positionQueue.then(() => store.savePosition(book.id, book.anchor)).catch(report);
+    positionQueue = positionQueue.then(() => store.savePosition(book.id, book.anchor, book.text)).catch(report);
     $('reader-back').focus({ preventScroll: true });
   }
   function renderPreferences() {
@@ -242,7 +330,7 @@ export async function startApp(document, environment = window, dependencies = {}
     if (announce) $('voice-status').textContent = `清單已更新，共 ${total} 個本機粵普聲線。`;
     return total;
   }
-  bind('edit-library', 'click', () => { editing = !editing; renderShelf(); });
+  bind('edit-library', 'click', () => { if (!publishing && !managementLocked()) { editing = !editing; renderShelf(); } });
   bind('add-first', 'click', () => openEditor());
   bind('add-book', 'click', () => openEditor());
   bind('shelf-prev', 'click', () => { shelfPage--; renderShelf(); });
@@ -259,8 +347,12 @@ export async function startApp(document, environment = window, dependencies = {}
   });
   bind('editor-form', 'submit', async (event) => {
     event.preventDefault();
-    if (savingEditor) return;
+    if (savingEditor || checkingEditor || publishing || managementLocked()) return;
     $('editor-error').hidden = true;
+    const version = editorVersion;
+    checkingEditor = true;
+    try { if (!await checkText(true)) return; } finally { checkingEditor = false; }
+    if (view !== 'editor' || version !== editorVersion || savingEditor) return;
     const input = editorValue();
     if (!input.title.trim() || !splitSentences(input.text).length) {
       $('editor-error').textContent = '請填寫課文名稱，並加入可以朗讀的文字。';
@@ -275,6 +367,7 @@ export async function startApp(document, environment = window, dependencies = {}
       const saved = await store.saveBook({ ...input, ...(editorId ? { id: editorId } : {}) });
       // Keep the persisted ID even if refreshing the shelf subsequently fails.
       editorId = saved.id; originalEditor = { ...input }; committed = true;
+      await changedDraft();
       await reloadLibrary();
       shelfPage = Math.floor(books.findIndex((book) => book.id === saved.id) / 3);
       originalEditor = editorValue(); showView('shelf'); renderShelf(); message('課文已放進書架。');
@@ -292,9 +385,66 @@ export async function startApp(document, environment = window, dependencies = {}
     if ($('book-text').value && !await confirmation('換入 TXT 的全文？', '目前文字欄的內容會被這個檔案取代，儲存前仍可修改。', '換入全文')) return;
     if (view !== 'editor' || editor !== editorVersion || savingEditor) return;
     $('book-text').value = text;
+    normalizationOriginal = null; $('restore-original').hidden = true;
     if (!$('book-title').value.trim()) $('book-title').value = file.name.replace(/\.txt$/i, '');
     message('全文已換入，檢查後按儲存。');
   });
+  bind('check-text', 'click', () => checkText());
+  bind('restore-original', 'click', async () => {
+    const version = editorVersion;
+    if (!normalizationOriginal || !await confirmation('還原整理前原文？', '這會取代目前文字欄的內容，請先確認沒有需要保留的新修改。', '還原原文')) return;
+    if (view !== 'editor' || version !== editorVersion || savingEditor) return;
+    $('book-text').value = normalizationOriginal; normalizationOriginal = null;
+    $('restore-original').hidden = true; $('normalization-note').textContent = '已還原整理前原文。';
+  });
+  async function syncFamily() {
+    if (!family) return;
+    const result = await family.sync({ manual: true });
+    if (!result.skipped) message('家庭課文已更新。');
+  }
+  bind('sync-family', 'click', syncFamily);
+  bind('shelf-sync', 'click', syncFamily);
+  bind('connect-family', 'click', async () => {
+    if (!family) return;
+    await family.connect($('family-link').value.trim());
+    $('family-link').value = ''; message('已配對，這部裝置以後會自動檢查家庭課文。');
+  });
+  bind('disconnect-family', 'click', async () => {
+    if (!family || !await confirmation('解除這部裝置的連接？', '已下載的課文會保留。日後要更新，需再次開啟私人配對連結。', '解除連接')) return;
+    await family.disconnect(); message('已解除連接，已下載課文仍可閱讀。');
+  });
+  bind('show-pairing', 'click', () => { $('pairing-details').hidden = !$('pairing-details').hidden; });
+  bind('copy-pairing', 'click', async () => {
+    if (!family?.state.pairingURL) return;
+    if (environment.navigator.clipboard?.writeText) {
+      try { await environment.navigator.clipboard.writeText(family.state.pairingURL); message('已複製私人配對連結，請只傳給家人。'); return; } catch { /* Manual copy remains available. */ }
+    }
+    $('pairing-url').focus(); $('pairing-url').select?.();
+    message('請複製已選取的完整連結，只傳給家人。');
+  });
+  bind('publish-family', 'click', async () => {
+    if (!family || publishing || view !== 'shelf') return;
+    publishing = true; editing = false; renderFamily(); renderShelf();
+    $('edit-library').disabled = true; $('add-first').disabled = true; $('add-book').disabled = true;
+    try {
+      await Promise.all([positionQueue, settingsQueue]);
+      const result = await family.publish(await store.listBooks());
+      message(result.warning || '已發布到家庭書架，iPad 現在可以更新課文。', Boolean(result.warning));
+    } finally {
+      publishing = false; $('edit-library').disabled = false; $('add-first').disabled = false; $('add-book').disabled = false; renderFamily();
+    }
+  });
+  bind('reload-family', 'click', async () => {
+    if (!family || publishing) return;
+    if (!await confirmation('重新載入已發布課文？', '這會用 GitHub 上已發布的版本取代這個電腦管理頁的所有草稿。未發布的修改會捨棄，有需要請先下載完整備份。', '重新載入')) return;
+    await family.reloadManager(); message('已重新載入已發布課文。');
+  });
+  const automaticSync = () => {
+    if (!destroyed && family && family.state.mode === 'reader' && view !== 'reader' && view !== 'editor') family.sync().catch(() => {});
+  };
+  environment.addEventListener('pageshow', automaticSync);
+  environment.addEventListener('online', automaticSync);
+  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'visible') automaticSync(); });
   bind('page-prev', 'click', () => reader.turnPage(-1));
   bind('page-next', 'click', () => reader.turnPage(1));
   bind('stop-reading', 'click', () => reader.stop());
@@ -323,6 +473,7 @@ export async function startApp(document, environment = window, dependencies = {}
   });
   bind('restore-backup', 'click', () => { $('backup-file').value = ''; $('backup-file').click(); });
   bind('backup-file', 'change', async () => {
+    if (managementLocked()) return;
     const file = $('backup-file').files?.[0]; if (!file) return;
     const navigation = navigationVersion;
     const input = await file.text();
@@ -331,12 +482,13 @@ export async function startApp(document, environment = window, dependencies = {}
     if (!await confirmation('還原書架備份？', `備份含 ${inspected.count} 篇課文。會合併到現有書架，相同原文只保留一篇${inspected.settings ? '，並套用備份中的閱讀設定' : ''}。`, '合併還原')) return;
     if (view !== 'settings' || navigation !== navigationVersion) return;
     await Promise.all([settingsQueue, positionQueue]);
-    if (view !== 'settings' || navigation !== navigationVersion) return;
+    if (view !== 'settings' || navigation !== navigationVersion || managementLocked()) return;
     const result = await store.importBackup(input);
+    await changedDraft();
     await reloadLibrary(); renderPreferences(); reader.setPreferences(prefs); refreshVoices(); renderShelf();
     message(`還原完成，新增 ${result.added} 篇，略過 ${result.skipped} 篇相同課文。`);
   });
-  environment.addEventListener('beforeunload', (event) => { if (dirty() || savingEditor) { event.preventDefault(); event.returnValue = ''; } });
+  environment.addEventListener('beforeunload', (event) => { if (dirty() || savingEditor || publishing) { event.preventDefault(); event.returnValue = ''; } });
   async function checkOffline() {
     const target = $('offline-status');
     if (!('serviceWorker' in environment.navigator)) { target.textContent = '目前開啟方式未提供離線安裝，請在 Safari 使用 HTTPS 網址。'; return; }
@@ -377,9 +529,13 @@ export async function startApp(document, environment = window, dependencies = {}
   try {
     await store.open(); await reloadLibrary();
     renderShelf(); renderPreferences();
-    $('edit-library').disabled = false; $('open-settings').disabled = false;
+    if (family) {
+      try { await family.initialize(); } catch (error) { renderFamily(); message(error.message, true); } finally { familyStarting = false; }
+      await reloadLibrary(); renderShelf(); renderFamily();
+    }
+    $('edit-library').disabled = managementLocked(); $('open-settings').disabled = false;
     $('app').setAttribute('aria-busy', 'false');
-    prepareOffline();
+    if (!managerMode) prepareOffline();
     environment.navigator.storage?.persist?.().catch(() => {});
   } catch (error) {
     $('app').setAttribute('aria-busy', 'false'); $('shelf-hint').textContent = '';
@@ -388,7 +544,7 @@ export async function startApp(document, environment = window, dependencies = {}
     const retry = document.createElement('button'); retry.className = 'ctrl'; retry.textContent = '重新開啟'; retry.addEventListener('click', () => environment.location.reload());
     fatal.append(text, retry); $('shelf-view').append(fatal);
   }
-  return { store, reader, getView: () => view, flush: () => Promise.all([positionQueue, settingsQueue]), destroy() { if (!destroyed) { reader.destroy(); destroyed = true; } } };
+  return { store, reader, family, getView: () => view, flush: () => Promise.all([positionQueue, settingsQueue]), destroy() { if (!destroyed) { reader.destroy(); destroyed = true; } } };
 }
 
 if (typeof document !== 'undefined') startApp(document).catch((error) => {

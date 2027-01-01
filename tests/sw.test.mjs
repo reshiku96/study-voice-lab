@@ -14,6 +14,11 @@ const SHELL_FILES = [
   "speech-utils.js",
   "reader.js",
   "storage.js",
+  "family-crypto.js",
+  "family-sync.js",
+  "text-normalization.js",
+  "qr-code.js",
+  "vendor/qrcode.mjs",
   "characters.svg",
   "manifest.webmanifest",
   "icon.svg",
@@ -216,6 +221,10 @@ test("fetch leaves non-GET, cross-origin, out-of-scope and unknown resources alo
     { method: "GET", url: "https://example.github.io/another-repo/app.js", mode: "same-origin" },
     { method: "GET", url: "https://example.github.io/study-voice-lab-sibling/app.js", mode: "same-origin" },
     { method: "GET", url: `${REPO_SCOPE}private-report.json`, mode: "same-origin" },
+    { method: "GET", url: `${REPO_SCOPE}family-library.json`, mode: "same-origin" },
+    { method: "GET", url: `${REPO_SCOPE}.family-sync.json`, mode: "same-origin" },
+    { method: "GET", url: `${REPO_SCOPE}api/manager/session`, mode: "same-origin" },
+    { method: "GET", url: `${REPO_SCOPE}vendor/qrcode-LICENSE.txt`, mode: "same-origin" },
     { method: "GET", url: `${REPO_SCOPE}not-in-shell.js`, mode: "same-origin" },
   ];
 

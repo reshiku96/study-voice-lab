@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#fff2d9">
+  <meta name="referrer" content="no-referrer">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="description" content="孩子的點讀小書架，在 iPad 加入課文，點字聽廣東話或普通話。">
@@ -20,9 +21,14 @@
     <div class="awning" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
     <header class="shelf-header bar">
       <div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="./characters.svg#ss-ribbon"/></svg><h1 id="shelf-title">我的小書架</h1></div>
-      <nav class="tools" aria-label="書架工具"><button id="edit-library" class="ctrl" disabled><span aria-hidden="true">✎</span> 編輯</button><button id="open-settings" class="ctrl" disabled><span aria-hidden="true">⚙</span> 設定</button></nav>
+      <nav class="tools" aria-label="書架工具"><button id="shelf-sync" class="ctrl" hidden>↻ 更新課文</button><button id="edit-library" class="ctrl" disabled><span aria-hidden="true">✎</span> 編輯</button><button id="open-settings" class="ctrl" disabled><span aria-hidden="true">⚙</span> 設定</button></nav>
     </header>
     <p id="shelf-hint" class="shelf-hint">正在打開小書架…</p>
+    <section id="manager-panel" class="manager-panel" aria-labelledby="manager-heading" hidden>
+      <div><h2 id="manager-heading">家長課文管理</h2><p id="manager-status" role="status">正在準備電腦管理…</p></div>
+      <div class="tools"><button id="publish-family" class="ctrl hot" disabled>發布到 iPad</button><button id="show-pairing" class="ctrl" disabled>iPad 首次配對</button><button id="reload-family" class="ctrl small" disabled>重新載入已發布課文</button></div>
+      <div id="pairing-details" class="pairing-details" hidden><img id="pairing-qr" class="pairing-qr" alt="用 iPad 相機掃描以配對家庭書架"><p>用 iPad 相機掃描，或開啟下面的連結，只需配對一次。這條連結能解鎖家庭課文，請只交給家人。</p><label for="pairing-url">私人配對連結</label><input id="pairing-url" type="url" readonly autocomplete="off" spellcheck="false"><button id="copy-pairing" class="ctrl small">複製連結</button><p class="mini">配對後會記住連線。清除網站資料或換裝置時，才需重新配對。</p></div>
+    </section>
     <div id="empty-shelf" class="empty-shelf" hidden>
       <div class="welcome-friends" aria-hidden="true"><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-pebble"/></svg><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-dandy"/></svg><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-astro"/></svg></div>
       <h2>故事，從這裏開始</h2><p>把想讀的課文放進來，<br>一起慢慢讀、慢慢聽。</p>
@@ -40,7 +46,8 @@
       <fieldset><legend>選一位閱讀小夥伴</legend><div id="character-picker" class="character-picker"></div></fieldset>
       <div class="bar"><label for="book-text">課文全文</label><button id="import-text" class="ctrl small" type="button">匯入 TXT</button></div>
       <textarea id="book-text" required placeholder="在這裏輸入或貼上全文，原來的段落會保留下來。" spellcheck="false"></textarea>
-      <p class="mini">直接在 iPad 加入便可以。儲存後，點任何字就會讀出所在的小句。</p>
+      <section class="text-cleanup" aria-label="課文字元整理"><div class="tools"><button id="check-text" type="button" class="ctrl small">檢查及整理字元</button><button id="restore-original" type="button" class="ctrl small" hidden>還原整理前原文</button></div><p id="normalization-note" class="mini" role="status">整理前會顯示改動，段落及空白會保留。</p></section>
+      <p class="mini">可以手打、貼上全文，或匯入 UTF-8 TXT。儲存後，點任何字就會讀出所在的小句。</p>
       <p id="editor-error" class="error inline-error" role="alert" hidden></p>
     </form>
   </section>
@@ -65,14 +72,16 @@
         <div class="bar"><button id="refresh-voices" class="ctrl">重新取得聲線</button><span id="voice-status" class="mini" role="status"></span></div>
         <details><summary>粵普切換和增強聲線的說明</summary><p>這部 iPad 先前測試時，將系統朗讀預設設為「國語」後，網頁才可正常切換粵普。如兩種選擇都讀成廣東話，可到 iPad「設定」的「輔助使用」朗讀設定檢查預設語言。</p><p>網頁未必能取得已下載的增強聲線版本。重新取得會更新裝置回報的清單，音質仍由 iPad 決定。</p><p>高亮跟隨系統回報的位置，部分字可能沒有回報，亦可能按詞組高亮。</p></details>
       </section>
-      <section class="settings-card" aria-labelledby="backup-heading"><h3 id="backup-heading">好好保存故事</h3><p class="mini">課文只保存在這個瀏覽器。清除網站資料可能令書架遺失，請定期將備份存入「檔案」。</p><div class="tools"><button id="export-backup" class="ctrl">下載完整備份</button><button id="restore-backup" class="ctrl">還原備份</button></div><p class="mini">還原會合併課文並套用備份設定，相同原文只保留一篇。</p></section>
+      <section class="settings-card" aria-labelledby="backup-heading"><h3 id="backup-heading">好好保存故事</h3><p class="mini">這個瀏覽器會保存課文及閱讀位置。未發布的課文及本機修改請定期備份，清除網站資料可能令它們遺失。</p><div class="tools"><button id="export-backup" class="ctrl">下載完整備份</button><button id="restore-backup" class="ctrl">還原備份</button></div><p class="mini">還原會合併課文並套用備份設定，相同原文只保留一篇。</p></section>
+      <section id="family-settings" class="settings-card" aria-labelledby="family-heading"><h3 id="family-heading">家庭書架</h3><p id="family-status" class="mini" role="status">尚未連接家庭書架。</p><div id="connect-family-form"><label for="family-link">貼上電腦提供的私人配對連結</label><input id="family-link" type="url" autocomplete="off" spellcheck="false" placeholder="貼上完整配對連結"><button id="connect-family" class="ctrl">連接家庭書架</button></div><div class="tools"><button id="sync-family" class="ctrl" hidden>立即更新課文</button><button id="disconnect-family" class="ctrl small" hidden>解除這部裝置的連接</button></div><p class="mini">電腦發布後，這裏會下載課文供離線閱讀。已有的本機課文、閱讀位置及聲線設定會保留。配對資料不包括在一般備份內。</p></section>
       <section class="settings-card" aria-labelledby="offline-heading"><h3 id="offline-heading">隨時打開書架</h3><p id="offline-status" class="mini" role="status">正在檢查離線準備…</p><div class="tools"><button id="check-update" class="ctrl">檢查程式更新</button><button id="apply-update" class="ctrl hot" hidden>重新開啟新版</button></div><p class="mini">Safari 分享選單 →「加入主畫面」。首次準備及程式更新需要網絡。聲線須先在 iPad 下載。</p></section>
-      <p class="version-note">我的點讀書架 1.0.0 · 家庭閱讀角落<br>角色屬原權利人，這是非官方家庭自用作品。</p>
+      <p class="version-note">我的點讀書架 1.1.0 · 家庭閱讀角落<br>角色屬原權利人，這是非官方家庭自用作品。</p>
     </div>
   </section>
   <div id="app-message" class="app-message" role="status" hidden></div>
 </main>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-description"><form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-description"></p><div class="dialog-actions"><button class="ctrl" value="cancel" autofocus>取消</button><button id="confirm-accept" class="ctrl hot" value="accept">確定</button></div></form></dialog>
+<dialog id="normalization-dialog" aria-labelledby="normalization-heading"><form method="dialog"><h2 id="normalization-heading">整理課文字元</h2><p>找到以下可整理的字元。只會套用列出的改動，段落及空白會保留。</p><ul id="normalization-changes"></ul><p class="mini">整理後仍可還原原文。裝置聲線能否讀出個別字，仍需實際試讀。</p><div class="dialog-actions"><button class="ctrl" value="cancel" autofocus>返回編輯</button><button class="ctrl" value="keep">保留原樣</button><button class="ctrl hot" value="apply">採用整理</button></div></form></dialog>
 <input id="text-file" type="file" accept=".txt,text/plain" hidden>
 <input id="backup-file" type="file" accept=".json,application/json" hidden>
 <noscript><p class="error">請開啟 JavaScript，以使用課文保存和點讀功能。</p></noscript>

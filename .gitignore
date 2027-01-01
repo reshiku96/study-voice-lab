@@ -7,3 +7,7 @@ ipad-voice-test-*.json
 .pages-head
 __pycache__/
 qr-test-*/
+.family-sync.json
+.family-sync.json.tmp-*
+.family-sync.lock
+.pages-head.tmp-*

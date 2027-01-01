@@ -72,25 +72,33 @@ class ReleaseFixture(unittest.TestCase):
 class PrepareTests(ReleaseFixture):
     def test_release_manifest_contains_reader_and_all_artwork(self):
         required = {'reader.js', 'storage.js', 'characters.svg', 'touch-icon.png',
-                    'icon-192.png', 'icon-512.png'}
+                    'icon-192.png', 'icon-512.png', 'family-crypto.js',
+                    'family-sync.js', 'text-normalization.js', 'qr-code.js', 'vendor/qrcode.mjs'}
         self.assertTrue(required.issubset(publisher.FILES))
         self.assertEqual(set(publisher.BINARY_FILES),
                          {'touch-icon.png', 'icon-192.png', 'icon-512.png'})
         self.assertEqual(len(publisher.FILES), len(set(publisher.FILES)))
 
     def test_repository_includes_maintenance_sources_without_private_artifacts(self):
-        required = {'README.md', 'PLAN.md', 'package.json', 'server.mjs', 'publish.py',
+        required = {'README.md', 'PLAN.md', 'package.json', 'server.mjs', 'manager-server.mjs', '管理課文.cmd', 'publish.py',
                     '.gitignore', 'tests/app.test.mjs', 'tests/app-runtime.test.mjs',
                     'tests/reader.test.mjs', 'tests/storage.test.mjs',
                     'tests/speech-utils.test.mjs', 'tests/sw.test.mjs',
+                    'tests/family-crypto.test.mjs', 'tests/family-sync.test.mjs',
+                    'tests/manager-server.test.mjs', 'tests/text-normalization.test.mjs',
+                    'vendor/qrcode-LICENSE.txt', 'tests/qr-code.test.mjs',
                     'tests/publish.test.py'}
         self.assertTrue(required.issubset(publisher.FILES))
         self.assertNotIn('.pages-head', publisher.FILES)
+        for name in ['.family-sync.json', '.family-sync.lock', 'family-library.json']:
+            self.assertNotIn(name, publisher.FILES)
         for name in publisher.FILES:
             self.assertNotIn('test-results', name)
             self.assertNotIn('backup', name.lower())
-            self.assertNotIn('qr', name.lower())
+            if 'qr' in name.lower():
+                self.assertIn(name, {'qr-code.js', 'vendor/qrcode.mjs', 'vendor/qrcode-LICENSE.txt', 'tests/qr-code.test.mjs'})
             self.assertNotIn('mimo', name.lower())
+            self.assertNotIn('.tmp-', name.lower())
         worker = (PROJECT / 'sw.js').read_text(encoding='utf-8')
         for name in required:
             self.assertNotIn('"' + name + '"', worker,
@@ -107,6 +115,15 @@ class PrepareTests(ReleaseFixture):
         for name in publisher.BINARY_FILES:
             self.assertEqual(files[name], (self.root / name).read_bytes())
             self.assertTrue(files[name].startswith(PNG_HEADER))
+
+    def test_prepare_ignores_private_family_config_and_locally_staged_data(self):
+        original = publisher.prepare()
+        (self.root / '.family-sync.json').write_bytes(b'PRIVATE FAMILY KEY MUST STAY LOCAL')
+        (self.root / '.family-sync.json.tmp-private').write_bytes(b'PRIVATE TEMPORARY KEY')
+        (self.root / '.family-sync.lock').write_bytes(b'private lock metadata')
+        (self.root / 'family-library.json').write_bytes(b'not source-release data')
+        self.assertEqual(publisher.prepare(), original)
+        self.assertFalse(any(b'PRIVATE' in content for content in original[0].values()))
 
     def test_generated_cache_version_does_not_change_its_own_digest(self):
         files, version = publisher.prepare()
@@ -218,6 +235,15 @@ class PublishTests(ReleaseFixture):
         self.assertEqual(update_data, {'sha': self.commit, 'force': False})
         self.last_release.write_text.assert_called_once_with(
             self.commit + '\n', encoding='ascii')
+
+    def test_source_release_preserves_remote_family_payload_through_base_tree(self):
+        self.release()
+        tree = next(data for path, method, data in self.calls
+                    if path.endswith('/git/trees') and method == 'POST')
+        self.assertEqual(tree['base_tree'], self.base)
+        self.assertNotIn('family-library.json', {entry['path'] for entry in tree['tree']})
+        self.assertFalse(any(entry.get('sha', True) is None for entry in tree['tree']))
+        self.assertFalse(any('family-sync.json' in entry['path'] for entry in tree['tree']))
 
     def test_unexpected_remote_head_rejects_before_any_write(self):
         self.last_release.read_text.return_value = 'e' * 40

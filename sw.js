@@ -1,7 +1,7 @@
 "use strict";
 
 // Keep the scope in the cache key: GitHub Pages repositories share an origin.
-const CACHE_NAMESPACE = "study-voice-lab-v6344729642685418039";
+const CACHE_NAMESPACE = "study-voice-lab-v9463597032809201651";
 const SCOPE_URL = new URL(self.registration.scope);
 const SCOPE_SUFFIX = `::${SCOPE_URL.href}`;
 const CACHE_NAME = `${CACHE_NAMESPACE}${SCOPE_SUFFIX}`;
@@ -13,6 +13,11 @@ const APP_SHELL = [
   "speech-utils.js",
   "reader.js",
   "storage.js",
+  "family-crypto.js",
+  "family-sync.js",
+  "text-normalization.js",
+  "qr-code.js",
+  "vendor/qrcode.mjs",
   "characters.svg",
   "manifest.webmanifest",
   "icon.svg",

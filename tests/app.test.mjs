@@ -86,5 +86,5 @@ test('confirmations, editor errors and voice refresh feedback are wired', () => 
   assert.match(html, /<dialog id="confirm-dialog"/);
   assert.match(html, /id="editor-error"[^>]*role="alert"/);
   assert.match(html, /id="voice-status"[^>]*role="status"/);
-  for (const required of ['store.inspectBackup(input)', 'store.importBackup(input)', 'dialog.showModal()', 'store.savePosition(id, anchor)']) assert.ok(source.includes(required));
+  for (const required of ['store.inspectBackup(input)', 'store.importBackup(input)', 'dialog.showModal()', 'store.savePosition(id, anchor, expectedText)']) assert.ok(source.includes(required));
 });

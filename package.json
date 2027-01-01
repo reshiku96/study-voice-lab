@@ -1,10 +1,11 @@
 {
   "name": "study-voice-lab",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "manager": "node manager-server.mjs",
     "test": "node --test --test-isolation=none tests/*.test.mjs"
   }
 }

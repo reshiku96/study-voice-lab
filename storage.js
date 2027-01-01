@@ -12,6 +12,40 @@ const freshState = () => ({ version: 1, books: [], settings: copy(DEFAULT_SETTIN
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const readable = (value) => typeof value === 'string' && splitSentences(value).length > 0;
 const anchorFor = (value, text) => Math.min(Math.max(0, Number.isInteger(value) ? value : 0), Math.max(0, text.length - 1));
+const validSourceId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\u0000-\u001f\u007f]/u.test(value);
+const sharedBook = (book) => typeof book.familyId === 'string' && typeof book.sourceBookId === 'string';
+const backupBook = (book) => {
+  const { familyId, sourceBookId, ...content } = book;
+  return content;
+};
+const publishableContents = (books) => books.map(({ id, title, text, character, createdAt, updatedAt, originalText }) => ({
+  id, title, text, character, createdAt, updatedAt, ...(typeof originalText === 'string' && originalText !== text ? { originalText } : {}),
+}));
+
+function originalTextFrom(input, text, fallback) {
+  if (input === undefined) return fallback === text ? undefined : fallback;
+  if (input === null || input === text) return undefined;
+  if (typeof input !== 'string') throw new Error('課文原字格式不正確，未有更改書架。');
+  return input;
+}
+
+function familyLibraryFrom(source) {
+  if (!object(source) || !validSourceId(source.id) || !Number.isSafeInteger(source.revision) || source.revision < 0 || !Array.isArray(source.books)) {
+    throw new Error('家庭書架格式不正確，原有課文已保留。');
+  }
+  const seen = new Set();
+  const books = source.books.map((item) => {
+    if (!object(item) || !validSourceId(item.id) || seen.has(item.id) || typeof item.title !== 'string' || !item.title.trim() || !readable(item.text) || !CHARACTERS.includes(item.character) || ['createdAt', 'updatedAt'].some((field) => !Number.isFinite(item[field]) || item[field] < 0)) {
+      throw new Error('家庭書架的課文格式不正確，原有課文已保留。');
+    }
+    seen.add(item.id);
+    const book = { id: item.id, title: item.title.trim(), text: item.text, character: item.character, createdAt: item.createdAt, updatedAt: item.updatedAt };
+    const originalText = originalTextFrom(item.originalText, item.text);
+    if (originalText !== undefined) book.originalText = originalText;
+    return book;
+  });
+  return { id: source.id, revision: source.revision, books };
+}
 
 function settingsFrom(source = {}, strict = false) {
   if (!object(source)) {
@@ -145,6 +179,7 @@ export class LibraryStore {
       const index = input.id ? state.books.findIndex((book) => book.id === input.id) : -1;
       if (input.id && index < 0) throw new Error('找不到這篇課文，請返回書架再試。');
       const old = index >= 0 ? state.books[index] : null;
+      if (old && sharedBook(old)) throw new Error('這篇課文由家庭書架管理，請在電腦修改後發布。');
       const character = input.character ?? old?.character ?? CHARACTERS[state.books.length % CHARACTERS.length];
       if (!CHARACTERS.includes(character)) throw new Error('請重新選擇課文封面。');
       const now = this.now();
@@ -154,6 +189,8 @@ export class LibraryStore {
         createdAt: old?.createdAt ?? now, updatedAt: now, lastReadAt: old?.lastReadAt || 0,
         anchor: changedText ? 0 : anchorFor(input.anchor ?? old?.anchor ?? 0, input.text),
       };
+      const originalText = originalTextFrom(input.originalText, input.text, changedText ? undefined : old?.originalText);
+      if (originalText !== undefined) book.originalText = originalText;
       if (old) state.books[index] = book;
       else state.books.push(book);
       return book;
@@ -164,18 +201,85 @@ export class LibraryStore {
     return this.transaction(true, (state) => {
       const index = state.books.findIndex((book) => book.id === id);
       if (index < 0) return false;
+      if (sharedBook(state.books[index])) throw new Error('這篇課文由家庭書架管理，請在電腦刪除後發布。');
       state.books.splice(index, 1);
       return true;
     });
   }
 
-  savePosition(id, anchor) {
+  savePosition(id, anchor, expectedText) {
     return this.transaction(true, (state) => {
       const book = state.books.find((item) => item.id === id);
       if (!book) return null;
+      if (typeof expectedText === 'string' && book.text !== expectedText) return null;
       book.anchor = anchorFor(anchor, book.text);
       book.lastReadAt = this.now();
       return book;
+    });
+  }
+
+  getFamilyRevision(id) {
+    return this.transaction(false, (state) => (state.familyLibraries || []).find((family) => family.id === id)?.revision ?? null);
+  }
+
+  /** Used only by the computer manager's separate origin and database. */
+  replaceManagerLibrary(input) {
+    let books, expectedContents;
+    try {
+      books = familyLibraryFrom({ id: 'manager-library', revision: 0, books: input?.books }).books;
+      if (input.expectedBooks !== undefined) {
+        if (!Array.isArray(input.expectedBooks) || input.expectedBooks.some((book) => !object(book))) throw new Error('電腦課文核對資料格式不正確，原有草稿已保留。');
+        expectedContents = JSON.stringify(publishableContents(input.expectedBooks));
+      }
+    }
+    catch (error) { return Promise.reject(error); }
+    return this.transaction(true, (state) => {
+      if (expectedContents !== undefined && JSON.stringify(publishableContents(state.books)) !== expectedContents) {
+        throw new Error('電腦課文在載入期間已有修改，原有草稿已保留。請先備份，再重新載入。');
+      }
+      state.books = books.map((source) => {
+        const old = state.books.find((book) => book.id === source.id);
+        return { ...source, anchor: old?.text === source.text ? anchorFor(old.anchor, source.text) : 0, lastReadAt: old?.lastReadAt || 0 };
+      });
+      state.familyLibraries = [];
+      return state.books;
+    });
+  }
+
+  applyFamilyLibrary(input) {
+    let library;
+    try { library = familyLibraryFrom(input); } catch (error) { return Promise.reject(error); }
+    return this.transaction(true, (state) => {
+      const families = state.familyLibraries || [];
+      const existingFamily = families.find((family) => family.id === library.id);
+      if (existingFamily && library.revision < existingFamily.revision) throw new Error('家庭書架版本較舊，已保留目前課文。');
+      const result = { added: 0, updated: 0, removed: 0, total: state.books.length, revision: library.revision, unchanged: false };
+      if (existingFamily?.revision === library.revision) return { ...result, unchanged: true };
+      const previous = state.books.filter((book) => sharedBook(book) && book.familyId === library.id);
+      const incomingIds = new Set(library.books.map((book) => book.id));
+      const replacement = new Map();
+      const additions = [];
+      for (const source of library.books) {
+        const old = previous.find((book) => book.sourceBookId === source.id);
+        const book = {
+          ...source, id: old?.id || this.newId([...state.books, ...additions]),
+          familyId: library.id, sourceBookId: source.id,
+          anchor: old?.text === source.text ? anchorFor(old.anchor, source.text) : 0,
+          lastReadAt: old?.lastReadAt || 0,
+        };
+        if (old) {
+          replacement.set(old.id, book);
+          if (['title', 'text', 'character', 'createdAt', 'updatedAt', 'originalText'].some((field) => old[field] !== book[field])) result.updated += 1;
+        } else { additions.push(book); result.added += 1; }
+      }
+      state.books = state.books.flatMap((book) => {
+        if (!sharedBook(book) || book.familyId !== library.id) return [book];
+        if (!incomingIds.has(book.sourceBookId)) { result.removed += 1; return []; }
+        return [replacement.get(book.id)];
+      }).concat(additions);
+      state.familyLibraries = families.filter((family) => family.id !== library.id).concat({ id: library.id, revision: library.revision });
+      result.total = state.books.length;
+      return result;
     });
   }
 
@@ -189,7 +293,7 @@ export class LibraryStore {
   }
 
   exportBackup() {
-    return this.transaction(false, (state) => ({ format: BACKUP_FORMAT, version: 1, exportedAt: new Date(this.now()).toISOString(), books: state.books, settings: settingsFrom(state.settings) }));
+    return this.transaction(false, (state) => ({ format: BACKUP_FORMAT, version: 1, exportedAt: new Date(this.now()).toISOString(), books: state.books.map(backupBook), settings: settingsFrom(state.settings) }));
   }
 
   inspectBackup(input) {
@@ -208,7 +312,10 @@ export class LibraryStore {
       }
       const times = ['createdAt', 'updatedAt', 'lastReadAt'];
       if (times.some((field) => !Number.isFinite(item[field]) || item[field] < 0)) throw new Error('備份中的課文日期格式不正確，未有更改書架。');
-      return { id: item.id, title: item.title.trim(), text: item.text, character: item.character, anchor: item.anchor, createdAt: item.createdAt, updatedAt: item.updatedAt, lastReadAt: item.lastReadAt };
+      const book = { id: item.id, title: item.title.trim(), text: item.text, character: item.character, anchor: item.anchor, createdAt: item.createdAt, updatedAt: item.updatedAt, lastReadAt: item.lastReadAt };
+      const originalText = originalTextFrom(item.originalText, item.text);
+      if (originalText !== undefined) book.originalText = originalText;
+      return book;
     });
     const settings = source.settings === undefined ? null : settingsFrom(source.settings, true);
     return { books, settings, count: books.length };
