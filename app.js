@@ -35,7 +35,7 @@ export async function startApp(document, environment = window, dependencies = {}
   const managerMode = isManagerLocation(environment.location);
   const cloudMode = !managerMode && Boolean(CLOUD_ENABLED || dependencies.CloudSync);
   const store = new Store({ indexedDB: environment.indexedDB, ...(managerMode ? { databaseName: 'study-reading-manager' } : {}) });
-  let books = [], prefs, shelfPage = 0, editing = false, view = 'shelf';
+  let books = [], prefs, shelfPage = 0, editing = false, view = cloudMode ? 'login' : 'shelf';
   let editorId = null, chosenCharacter = 'dandy', originalEditor = null, currentReaderId = null;
   let editorCloudVersion, editorLocalRevision;
   let positionQueue = Promise.resolve(), settingsQueue = Promise.resolve(), messageTimer;
@@ -43,7 +43,9 @@ export async function startApp(document, environment = window, dependencies = {}
   let savingEditor = false, navigationVersion = 0, editorVersion = 0;
   let normalizationOriginal = null, family, publishing = false, checkingEditor = false, familyStarting = managerMode || cloudMode;
   let trashRenderVersion = 0, restoringDeleted = false;
-  const managementLocked = () => (managerMode && (familyStarting || publishing || family?.state.busy)) || (cloudMode && (familyStarting || (family?.state.busy && !family.state.connected)));
+  let authenticating = false, changingPassword = false, authLoading = cloudMode, resumeView = null;
+  const authenticationLocked = () => cloudMode && (familyStarting || authLoading || !family?.state.connected || family.state.loginRequired);
+  const managementLocked = () => (managerMode && (familyStarting || publishing || family?.state.busy)) || authenticationLocked();
   const canEditBook = (book) => cloudMode ? (family?.canEdit?.(book) ?? !book.familyId) : !book.familyId;
   const message = (text, error = false) => {
     const box = $('app-message');
@@ -69,7 +71,7 @@ export async function startApp(document, environment = window, dependencies = {}
     dialog.showModal();
   });
   const editorValue = () => ({ title: $('book-title').value, text: $('book-text').value, character: chosenCharacter, originalText: normalizationOriginal });
-  const dirty = () => view === 'editor' && originalEditor && editorChanged(originalEditor, editorValue());
+  const dirty = () => (view === 'editor' || resumeView === 'editor') && originalEditor && editorChanged(originalEditor, editorValue());
   const svg = (name, className = '') => {
     const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     node.setAttribute('viewBox', '0 0 180 180');
@@ -98,34 +100,49 @@ export async function startApp(document, environment = window, dependencies = {}
       $('stop-reading').disabled = !state.speaking;
     },
   });
+  function renderLogin() {
+    const loading = familyStarting || authLoading;
+    $('login-loading').hidden = !loading;
+    $('login-form').hidden = loading;
+    $('login-password').disabled = loading || authenticating;
+    $('login-submit').disabled = loading || authenticating;
+    $('login-view').setAttribute('aria-busy', String(loading));
+  }
+  function requireLogin() {
+    if (!cloudMode) return;
+    if (view === 'editor') resumeView = 'editor';
+    for (const id of ['confirm-dialog', 'normalization-dialog']) if ($(id).open) $(id).close('cancel');
+    $('app-message').hidden = true;
+    showView('login');
+    renderLogin();
+  }
+  function showAuthenticatedView() {
+    if (authenticationLocked()) { requireLogin(); return; }
+    const next = resumeView === 'editor' ? 'editor' : 'shelf';
+    resumeView = null;
+    showView(next);
+    if (next === 'editor') $('book-text').focus({ preventScroll: true });
+  }
   function renderFamily(state = family?.state) {
     if (!state) return;
     const manager = state.mode === 'manager';
     const cloud = state.mode === 'cloud';
     $('manager-panel').hidden = !manager;
-    $('family-settings').hidden = manager;
+    $('family-settings').hidden = manager || cloud;
+    $('password-settings').hidden = !cloud || !state.connected || state.loginRequired;
+    $('cloud-status').textContent = state.status;
+    if (cloud) $('open-settings').disabled = authenticationLocked();
     $('manager-status').textContent = state.status;
     $('family-status').textContent = state.status;
-    $('cloud-sharing').hidden = !cloud || !state.connected;
     $('cloud-trash').hidden = !cloud || !state.connected;
-    $('show-cloud-pairing').disabled = !state.pairingURL || state.busy;
     if (cloud) {
-      $('family-link-label').textContent = '貼上家人提供的私人家庭連結';
-      $('family-description').textContent = '全家共用同一個書架。每部裝置可加入及修改課文，閱讀位置、聲線及字級分開保存。原有本機課文會保留。';
       $('backup-description').textContent = '備份會保留這部裝置的課文及閱讀設定。尚未更新到家庭書架的內容請定期備份，清除網站資料可能令它們遺失。';
-      if (!state.connected) $('cloud-pairing-details').hidden = true;
-      if (state.pairingURL && $('cloud-pairing-url').value !== state.pairingURL) {
-        $('cloud-pairing-url').value = state.pairingURL;
-        try {
-          $('cloud-pairing-qr').src = pairingQRCode(state.pairingURL, { origin: environment.location?.origin });
-          $('cloud-pairing-qr').hidden = false;
-        } catch { $('cloud-pairing-qr').hidden = true; }
-      }
       if (!state.connected) {
         trashRenderVersion += 1; $('cloud-trash-list').replaceChildren();
-        $('cloud-pairing-url').value = '';
-        $('cloud-pairing-qr').removeAttribute?.('src');
       }
+      $('logout').disabled = authenticating || changingPassword || state.busy;
+      $('change-password').disabled = authenticating || changingPassword || state.busy;
+      if (state.loginRequired) requireLogin();
     }
     $('publish-family').disabled = !state.connected || state.busy || state.conflict || publishing;
     $('show-pairing').disabled = !state.pairingURL;
@@ -137,17 +154,17 @@ export async function startApp(document, environment = window, dependencies = {}
       $('pairing-url').value = state.pairingURL;
       $('pairing-qr').src = pairingQRCode(state.pairingURL);
     }
-    $('connect-family-form').hidden = state.connected;
+    $('connect-family-form').hidden = state.connected || cloud;
     $('connect-family').disabled = state.busy;
-    $('sync-family').hidden = !state.connected || manager;
+    $('sync-family').hidden = !state.connected || manager || cloud;
     $('sync-family').disabled = state.busy;
-    $('shelf-sync').hidden = !state.connected || manager;
+    $('shelf-sync').hidden = !state.connected || manager || cloud;
     $('shelf-sync').disabled = state.busy;
-    $('disconnect-family').hidden = !state.connected || manager;
+    $('disconnect-family').hidden = !state.connected || manager || cloud;
     $('disconnect-family').disabled = state.busy;
     $('shelf-storage-note').textContent = manager
       ? '這裏儲存的是電腦草稿。完成整理後，按「發布到 iPad」。'
-      : cloud ? (state.pending ? '有課文等待更新，請保持這部裝置連網。' : state.connected ? '全家共用同一個書架，已下載課文可離線閱讀。' : '首次使用私人家庭連結後，便可與家人共用課文。')
+      : cloud ? (state.offline || state.stale ? state.status : state.pending ? '有課文等待更新，請保持這部裝置連網。' : state.connected ? '全家共用同一個書架，已下載課文可離線閱讀。' : '登入後，便可與家人共用課文。')
         : state.connected ? '家庭課文會從電腦更新，已下載的課文可離線閱讀。' : '課文保存在這部裝置，記得定期備份。';
   }
   const Sync = cloudMode ? (dependencies.CloudSync || CloudSync) : (dependencies.FamilySync || FamilySync);
@@ -221,12 +238,14 @@ export async function startApp(document, environment = window, dependencies = {}
     return forSave && choice === 'keep';
   }
   function showView(name) {
+    if (name !== 'login' && authenticationLocked()) return false;
     navigationVersion += 1;
     if (view === 'reader' && name !== 'reader') { reader.close(); currentReaderId = null; }
     view = name;
-    for (const key of ['shelf', 'editor', 'reader', 'settings']) $(key + '-view').hidden = name !== key;
+    for (const key of ['login', 'shelf', 'editor', 'reader', 'settings']) $(key + '-view').hidden = name !== key;
     document.title = name === 'reader' ? $('reading-title').textContent + ' · 我的點讀書架' : '我的點讀書架';
     environment.scrollTo?.(0, 0);
+    return true;
   }
   async function reloadLibrary(isCurrent = () => true) {
     const [savedBooks, savedPreferences] = await Promise.all([store.listBooks(), store.getSettings()]);
@@ -290,7 +309,7 @@ export async function startApp(document, environment = window, dependencies = {}
     $('book-grid').replaceChildren(...nodes);
   }
   async function returnToShelf() {
-    if (savingEditor) return;
+    if (savingEditor || authenticationLocked()) return;
     const navigation = ++navigationVersion;
     if (dirty() && !await confirmation('離開課文編輯？', '這次尚未儲存的修改會捨棄。', '捨棄修改')) return;
     if (navigation !== navigationVersion) return;
@@ -300,7 +319,7 @@ export async function startApp(document, environment = window, dependencies = {}
     if (!await reloadLibrary(() => shown === navigationVersion)) return;
     renderShelf();
     $('edit-library').focus({ preventScroll: true });
-    if (cloudMode) automaticSync();
+    if (cloudMode) automaticSync(true);
   }
   function renderCharacters() {
     $('character-picker').replaceChildren(...characters.map((name) => {
@@ -335,6 +354,7 @@ export async function startApp(document, environment = window, dependencies = {}
     $('book-title').focus({ preventScroll: true });
   }
   async function openBook(id) {
+    if (authenticationLocked()) return;
     const navigation = ++navigationVersion;
     await positionQueue;
     if (navigation !== navigationVersion) return;
@@ -389,6 +409,72 @@ export async function startApp(document, environment = window, dependencies = {}
     if (announce) $('voice-status').textContent = `清單已更新，共 ${total} 個本機粵普聲線。`;
     return total;
   }
+  bind('login-form', 'submit', async (event) => {
+    event.preventDefault();
+    if (!cloudMode || !family || authenticating || familyStarting) return;
+    const password = $('login-password').value;
+    $('login-error').hidden = true;
+    if (!password.length || Array.from(password).length > 128) {
+      $('login-error').textContent = '請輸入 1 至 128 個字元的家庭密碼。';
+      $('login-error').hidden = false; return;
+    }
+    authenticating = true; authLoading = true; renderLogin();
+    $('app').setAttribute('aria-busy', 'true');
+    try {
+      await family.login(password);
+      if (family.state.loginRequired || !family.state.connected) throw new Error('請重新輸入家庭密碼。');
+      await reloadLibrary();
+      authLoading = false; renderShelf();
+      $('login-password').value = '';
+      showAuthenticatedView();
+    } catch (error) {
+      requireLogin();
+      $('login-error').textContent = error.message || '暫時未能登入，請再試。';
+      $('login-error').hidden = false;
+    } finally {
+      authenticating = false; authLoading = false; renderLogin(); renderFamily();
+      $('app').setAttribute('aria-busy', 'false');
+      if (view === 'login') $('login-password').focus({ preventScroll: true });
+    }
+  });
+  bind('password-form', 'submit', async (event) => {
+    event.preventDefault();
+    if (!cloudMode || !family || changingPassword || authenticationLocked()) return;
+    const current = $('current-password').value, next = $('new-password').value;
+    $('password-error').hidden = true; $('password-success').hidden = true;
+    let errorText = '';
+    if (!current.length || !next.length || Array.from(current).length > 128 || Array.from(next).length > 128) errorText = '請輸入 1 至 128 個字元的目前密碼及新密碼。';
+    else if (next !== $('confirm-password').value) errorText = '兩次輸入的新密碼不同，請再確認。';
+    if (errorText) { $('password-error').textContent = errorText; $('password-error').hidden = false; return; }
+    changingPassword = true;
+    const controls = ['current-password', 'new-password', 'confirm-password', 'change-password', 'logout'];
+    controls.forEach((id) => { $(id).disabled = true; });
+    $('change-password').textContent = '正在修改…';
+    try {
+      await family.changePassword(current, next);
+      for (const id of ['current-password', 'new-password', 'confirm-password']) $(id).value = '';
+      $('password-success').textContent = '密碼已更新，這部裝置可繼續使用。其他裝置需要重新登入。';
+      $('password-success').hidden = false;
+    } catch (error) {
+      $('password-error').textContent = error.message || '未能修改密碼，請再試。';
+      $('password-error').hidden = false;
+    } finally {
+      changingPassword = false; controls.forEach((id) => { $(id).disabled = false; });
+      $('change-password').textContent = '修改密碼'; renderFamily();
+    }
+  });
+  bind('logout', 'click', async () => {
+    if (!cloudMode || !family || authenticationLocked() || changingPassword) return;
+    await Promise.all([positionQueue, settingsQueue]);
+    let failure;
+    try { await family.logout(); } catch (error) { failure = family.state.status || error.message; }
+    finally {
+      for (const id of ['login-password', 'current-password', 'new-password', 'confirm-password']) $(id).value = '';
+      $('login-error').hidden = true; $('password-error').hidden = true; $('password-success').hidden = true;
+      requireLogin();
+    }
+    if (failure) { $('login-error').textContent = failure; $('login-error').hidden = false; }
+  });
   bind('edit-library', 'click', () => { if (!publishing && !managementLocked()) { editing = !editing; renderShelf(); } });
   bind('add-first', 'click', () => openEditor());
   bind('add-book', 'click', () => openEditor());
@@ -396,12 +482,14 @@ export async function startApp(document, environment = window, dependencies = {}
   bind('shelf-next', 'click', () => { shelfPage++; renderShelf(); });
   for (const id of ['editor-back', 'reader-back', 'settings-back']) bind(id, 'click', returnToShelf);
   bind('open-settings', 'click', async () => {
+    if (authenticationLocked()) return;
     const navigation = ++navigationVersion;
     await settingsQueue;
     const savedPreferences = await store.getSettings();
     if (navigation !== navigationVersion) return;
     prefs = readingPreferences(savedPreferences);
-    renderPreferences(); refreshVoices(); showView('settings');
+    renderPreferences(); refreshVoices();
+    if (!showView('settings')) return;
     $('settings-back').focus({ preventScroll: true }); checkOffline();
     if (cloudMode) await renderDeleted();
   });
@@ -462,30 +550,22 @@ export async function startApp(document, environment = window, dependencies = {}
     $('restore-original').hidden = true; $('normalization-note').textContent = '已還原整理前原文。';
   });
   async function syncFamily() {
-    if (!family) return;
+    if (!family || cloudMode) return;
     const result = await family.sync({ manual: true });
     if (!result.skipped) message(cloudMode && family.state.pending ? family.state.status : '家庭課文已更新。');
   }
   bind('sync-family', 'click', syncFamily);
   bind('shelf-sync', 'click', syncFamily);
   bind('connect-family', 'click', async () => {
-    if (!family) return;
+    if (!family || cloudMode) return;
     await family.connect($('family-link').value.trim());
     $('family-link').value = ''; message('已配對，這部裝置以後會自動檢查家庭課文。');
   });
   bind('disconnect-family', 'click', async () => {
+    if (cloudMode) return;
     const description = cloudMode && family?.state.pending ? '這部裝置仍有等待更新的修改。解除後會保留本機內容，其他裝置暫時看不到。日後要更新，需再次開啟私人家庭連結。' : '已下載的課文會保留。日後要更新，需再次開啟私人配對連結。';
     if (!family || !await confirmation('解除這部裝置的連接？', description, '解除連接')) return;
     await family.disconnect(); await reloadLibrary(); renderShelf(); message('已解除連接，已下載課文仍可閱讀。');
-  });
-  bind('show-cloud-pairing', 'click', () => { $('cloud-pairing-details').hidden = !$('cloud-pairing-details').hidden; });
-  bind('copy-cloud-pairing', 'click', async () => {
-    if (!cloudMode || !family?.state.pairingURL) return;
-    if (environment.navigator.clipboard?.writeText) {
-      try { await environment.navigator.clipboard.writeText(family.state.pairingURL); message('已複製私人家庭連結，請只傳給家人。'); return; } catch { /* Manual copy remains available. */ }
-    }
-    $('cloud-pairing-url').focus(); $('cloud-pairing-url').select?.();
-    message('請複製已選取的完整連結，只傳給家人。');
   });
   bind('show-pairing', 'click', () => { $('pairing-details').hidden = !$('pairing-details').hidden; });
   bind('copy-pairing', 'click', async () => {
@@ -513,12 +593,12 @@ export async function startApp(document, environment = window, dependencies = {}
     if (!await confirmation('重新載入已發布課文？', '這會用 GitHub 上已發布的版本取代這個電腦管理頁的所有草稿。未發布的修改會捨棄，有需要請先下載完整備份。', '重新載入')) return;
     await family.reloadManager(); message('已重新載入已發布課文。');
   });
-  const automaticSync = () => {
-    if (!destroyed && family && (family.state.mode === 'reader' || family.state.mode === 'cloud') && view !== 'reader' && view !== 'editor' && document.visibilityState !== 'hidden') family.sync().catch(() => {});
+  const automaticSync = (force = false) => {
+    if (!destroyed && !familyStarting && !authenticationLocked() && family && (family.state.mode === 'reader' || family.state.mode === 'cloud') && view !== 'reader' && view !== 'editor' && document.visibilityState !== 'hidden') family.sync(cloudMode && force ? { manual: true } : undefined).catch(() => {});
   };
-  environment.addEventListener('pageshow', automaticSync);
-  environment.addEventListener('online', automaticSync);
-  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'visible') automaticSync(); });
+  environment.addEventListener('pageshow', () => automaticSync(true));
+  environment.addEventListener('online', () => automaticSync(true));
+  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'visible') automaticSync(true); });
   bind('page-prev', 'click', () => reader.turnPage(-1));
   bind('page-next', 'click', () => reader.turnPage(1));
   bind('stop-reading', 'click', () => reader.stop());
@@ -602,22 +682,29 @@ export async function startApp(document, environment = window, dependencies = {}
   bind('apply-update', 'click', async () => { await Promise.all([settingsQueue, positionQueue]); environment.location.reload(); });
   try {
     await store.open(); await reloadLibrary();
-    renderShelf(); renderPreferences();
+    renderPreferences();
+    if (!cloudMode) { renderShelf(); showView('shelf'); }
     if (family) {
-      try { await family.initialize(); } catch (error) { renderFamily(); message(error.message, true); } finally { familyStarting = false; }
+      try { await family.initialize(); } catch (error) {
+        if (cloudMode && (family.state.loginRequired || !family.state.connected)) { $('login-error').textContent = error.message; $('login-error').hidden = false; }
+        else message(error.message, true);
+      } finally { familyStarting = false; authLoading = false; }
       await reloadLibrary(); renderShelf(); renderFamily();
     }
-    $('edit-library').disabled = managementLocked(); $('open-settings').disabled = false;
+    if (cloudMode) { renderLogin(); showAuthenticatedView(); }
+    $('edit-library').disabled = managementLocked(); $('open-settings').disabled = authenticationLocked();
     $('app').setAttribute('aria-busy', 'false');
     if (!managerMode) prepareOffline();
     environment.navigator.storage?.persist?.().catch(() => {});
-    if (cloudMode && environment.setInterval) syncTimer = environment.setInterval(automaticSync, 30000);
+    if (cloudMode && environment.setInterval) syncTimer = environment.setInterval(() => automaticSync(), 30000);
   } catch (error) {
     $('app').setAttribute('aria-busy', 'false'); $('shelf-hint').textContent = '';
+    showView(cloudMode ? 'login' : 'shelf');
     const fatal = document.createElement('div'); fatal.className = 'error fatal-message'; fatal.setAttribute('role', 'alert');
     const text = document.createElement('p'); text.textContent = error.message || '未能開啟課文資料庫。';
     const retry = document.createElement('button'); retry.className = 'ctrl'; retry.textContent = '重新開啟'; retry.addEventListener('click', () => environment.location.reload());
-    fatal.append(text, retry); $('shelf-view').append(fatal);
+    fatal.append(text, retry); $(cloudMode ? 'login-view' : 'shelf-view').append(fatal);
+    if (cloudMode) { $('login-loading').hidden = true; $('login-form').hidden = true; }
   }
   return { store, reader, family, getView: () => view, flush: () => Promise.all([positionQueue, settingsQueue]), destroy() { if (!destroyed) { reader.destroy(); destroyed = true; if (syncTimer !== undefined) environment.clearInterval?.(syncTimer); } } };
 }

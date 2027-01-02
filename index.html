@@ -17,7 +17,24 @@
 </head>
 <body>
 <main id="app" class="app" aria-busy="true">
-  <section id="shelf-view" class="view room" aria-labelledby="shelf-title">
+  <section id="login-view" class="view room login-room" aria-labelledby="login-title">
+    <div class="awning" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="login-card">
+      <div class="welcome-friends login-friends" aria-hidden="true"><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-pebble"/></svg><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-dandy"/></svg><svg viewBox="0 0 180 180"><use href="./characters.svg#ss-astro"/></svg></div>
+      <h1 id="login-title">我的小書架</h1>
+      <p class="login-welcome">一起打開書本，讀一個好故事。</p>
+      <p id="login-loading" class="login-loading" role="status" aria-live="polite">正在讀取課文…</p>
+      <form id="login-form" class="login-form" hidden>
+        <label for="login-password">家庭密碼</label>
+        <input id="login-password" name="password" type="password" required minlength="1" maxlength="256" autocomplete="current-password" placeholder="輸入家庭密碼" aria-describedby="login-note login-error">
+        <p id="login-error" class="error inline-error" role="alert" hidden></p>
+        <button id="login-submit" class="ctrl hot" type="submit">登入</button>
+        <p id="login-note" class="mini">登入後會記住這部裝置，下次可直接打開書架。</p>
+      </form>
+    </div>
+    <div class="wood-shelf login-shelf" aria-hidden="true"><span></span></div>
+  </section>
+  <section id="shelf-view" class="view room" aria-labelledby="shelf-title" hidden>
     <div class="awning" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
     <header class="shelf-header bar">
       <div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="./characters.svg#ss-ribbon"/></svg><h1 id="shelf-title">我的小書架</h1></div>
@@ -73,10 +90,23 @@
         <details><summary>粵普切換和增強聲線的說明</summary><p>這部 iPad 先前測試時，將系統朗讀預設設為「國語」後，網頁才可正常切換粵普。如兩種選擇都讀成廣東話，可到 iPad「設定」的「輔助使用」朗讀設定檢查預設語言。</p><p>網頁未必能取得已下載的增強聲線版本。重新取得會更新裝置回報的清單，音質仍由 iPad 決定。</p><p>高亮跟隨系統回報的位置，部分字可能沒有回報，亦可能按詞組高亮。</p></details>
       </section>
       <section class="settings-card" aria-labelledby="backup-heading"><h3 id="backup-heading">好好保存故事</h3><p id="backup-description" class="mini">這個瀏覽器會保存課文及閱讀位置。未發布的課文及本機修改請定期備份，清除網站資料可能令它們遺失。</p><div class="tools"><button id="export-backup" class="ctrl">下載完整備份</button><button id="restore-backup" class="ctrl">還原備份</button></div><p class="mini">還原會合併課文並套用備份設定，相同原文只保留一篇。</p></section>
-      <section id="family-settings" class="settings-card" aria-labelledby="family-heading"><h3 id="family-heading">家庭書架</h3><p id="family-status" class="mini" role="status">尚未連接家庭書架。</p><div id="connect-family-form"><label id="family-link-label" for="family-link">貼上電腦提供的私人配對連結</label><input id="family-link" type="url" autocomplete="off" spellcheck="false" placeholder="貼上完整配對連結"><button id="connect-family" class="ctrl">連接家庭書架</button></div><div class="tools"><button id="sync-family" class="ctrl" hidden>立即更新課文</button><button id="disconnect-family" class="ctrl small" hidden>解除這部裝置的連接</button></div><p id="family-description" class="mini">電腦發布後，這裏會下載課文供離線閱讀。已有的本機課文、閱讀位置及聲線設定會保留。配對資料不包括在一般備份內。</p><div id="cloud-sharing" hidden><button id="show-cloud-pairing" class="ctrl" disabled>連接其他裝置</button><div id="cloud-pairing-details" class="pairing-details" hidden><img id="cloud-pairing-qr" class="pairing-qr" alt="掃描以加入同一個家庭書架"><p class="mini">用另一部裝置掃描，或開啟下面的連結。取得連結的人可以閱讀及修改家庭課文，請只傳給家人。</p><label for="cloud-pairing-url">私人家庭連結</label><input id="cloud-pairing-url" type="url" readonly autocomplete="off" spellcheck="false"><button id="copy-cloud-pairing" class="ctrl small">複製家庭連結</button><p class="mini">每部裝置只需加入一次。清除網站資料或更換裝置後，需要重新開啟家庭連結。</p></div></div></section>
+      <section id="family-settings" class="settings-card" aria-labelledby="family-heading"><h3 id="family-heading">家庭書架</h3><p id="family-status" class="mini" role="status">尚未連接家庭書架。</p><div id="connect-family-form"><label id="family-link-label" for="family-link">貼上電腦提供的私人配對連結</label><input id="family-link" type="url" autocomplete="off" spellcheck="false" placeholder="貼上完整配對連結"><button id="connect-family" class="ctrl">連接家庭書架</button></div><div class="tools"><button id="sync-family" class="ctrl" hidden>立即更新課文</button><button id="disconnect-family" class="ctrl small" hidden>解除這部裝置的連接</button></div><p id="family-description" class="mini">電腦發布後，這裏會下載課文供離線閱讀。已有的本機課文、閱讀位置及聲線設定會保留。配對資料不包括在一般備份內。</p></section>
+      <section id="password-settings" class="settings-card" aria-labelledby="password-heading" hidden>
+        <h3 id="password-heading">家庭密碼</h3><p id="cloud-status" class="mini" role="status"></p>
+        <p class="mini">全家共用同一個書架。課文會自動更新，閱讀位置、聲線及字級分開保存。</p>
+        <form id="password-form" class="password-form">
+          <label for="current-password">目前密碼</label><input id="current-password" type="password" required minlength="1" maxlength="256" autocomplete="current-password">
+          <label for="new-password">新密碼</label><input id="new-password" type="password" required minlength="1" maxlength="256" autocomplete="new-password">
+          <label for="confirm-password">再次輸入新密碼</label><input id="confirm-password" type="password" required minlength="1" maxlength="256" autocomplete="new-password">
+          <p id="password-error" class="error inline-error" role="alert" hidden></p>
+          <p id="password-success" class="mini password-success" role="status" hidden></p>
+          <div class="tools"><button id="change-password" type="submit" class="ctrl">修改密碼</button></div>
+        </form>
+        <div class="tools"><button id="logout" class="ctrl small">登出這部裝置</button></div>
+      </section>
       <section id="cloud-trash" class="settings-card" aria-labelledby="cloud-trash-heading" hidden><h3 id="cloud-trash-heading">最近刪除</h3><p class="mini">這部裝置保留的最近刪除課文。還原會在家庭書架加入一份新課文。</p><p id="cloud-trash-empty" class="mini">暫時沒有可還原的課文。</p><div id="cloud-trash-list" class="deleted-lessons"></div></section>
       <section class="settings-card" aria-labelledby="offline-heading"><h3 id="offline-heading">隨時打開書架</h3><p id="offline-status" class="mini" role="status">正在檢查離線準備…</p><div class="tools"><button id="check-update" class="ctrl">檢查程式更新</button><button id="apply-update" class="ctrl hot" hidden>重新開啟新版</button></div><p class="mini">Safari 分享選單 →「加入主畫面」。首次準備及程式更新需要網絡。聲線須先在 iPad 下載。</p></section>
-      <p class="version-note">我的點讀書架 1.2.0 · 家庭閱讀角落<br>角色屬原權利人，這是非官方家庭自用作品。</p>
+      <p class="version-note">我的點讀書架 1.3.0 · 家庭閱讀角落<br>角色屬原權利人，這是非官方家庭自用作品。</p>
     </div>
   </section>
   <div id="app-message" class="app-message" role="status" hidden></div>

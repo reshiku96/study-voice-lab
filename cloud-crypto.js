@@ -2,27 +2,23 @@ import { validateFamilyKey } from './family-crypto.js';
 
 const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 
-export function parseCloudPairingHash(hash) {
-  if (typeof hash !== 'string' || hash.length > 1400) return null;
-  const parameters = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
-  if (Array.from(parameters).length !== 3 || ['family', 'key', 'access'].some((field) => parameters.getAll(field).length !== 1)) return null;
-  const id = parameters.get('family'), key = parameters.get('key'), access = parameters.get('access');
-  if (!validId(id)) return null;
-  try { validateFamilyKey(key); validateFamilyKey(access); } catch { return null; }
-  return { id, key, access };
-}
-
-export function createCloudPairingURL(base, record) {
-  const pairing = parseCloudPairingHash(new URLSearchParams({ family: record.id, key: record.key, access: record.access }).toString());
-  if (!pairing) throw new Error('家庭連結資料不完整，請重新取得。');
-  const url = new URL(base);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('家庭連結網址不正確。');
-  url.hash = new URLSearchParams({ family: pairing.id, key: pairing.key, access: pairing.access }).toString();
-  return url.href;
+/** Only records written after a password session was verified can enable offline use. */
+export function validateCloudConnection(value) {
+  if (value?.mode !== 'cloud' || value.authentication !== 'password' || !validId(value.id) || !Number.isFinite(value.lastSynced) || value.lastSynced <= 0) return null;
+  try { validateFamilyKey(value.key); } catch { return null; }
+  return { mode: 'cloud', authentication: 'password', id: value.id, key: value.key, lastSynced: value.lastSynced };
 }
 
 export async function cloudKeyHash(key, crypto = globalThis.crypto) {
   validateFamilyKey(key);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function validateCloudSession(value, crypto = globalThis.crypto) {
+  const failure = () => Object.assign(new Error('家庭登入資料不完整，請重新登入。原有課文已保留。'), { invalidSession: true });
+  if (value?.authenticated !== true || !validId(value.id) || typeof value.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.keyHash)) throw failure();
+  try { validateFamilyKey(value.key); } catch { throw failure(); }
+  if (value.keyHash !== await cloudKeyHash(value.key, crypto)) throw failure();
+  return { mode: 'cloud', authentication: 'password', id: value.id, key: value.key };
 }

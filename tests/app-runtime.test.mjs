@@ -5,7 +5,7 @@ import { webcrypto } from 'node:crypto';
 import { startApp } from '../app.js';
 import { LibraryStore as RealLibraryStore } from '../storage.js';
 import { CloudSync as RealCloudSync } from '../cloud-sync.js';
-import { cloudKeyHash, createCloudPairingURL } from '../cloud-crypto.js';
+import { cloudKeyHash } from '../cloud-crypto.js';
 import { newFamilyKey, decryptLibrary } from '../family-crypto.js';
 
 // These fixtures exercise the real app's event handlers with controllable
@@ -69,8 +69,9 @@ class Element extends Events {
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((node) => node !== this); }
 }
 
-class Document {
+class Document extends Events {
   constructor() {
+    super();
     this.ids = new Map(); this.body = new Element('body', this); this.title = '';
     for (const match of html.matchAll(/<([a-z0-9-]+)\b[^>]*\bid="([^"]+)"[^>]*>/gi)) {
       const element = this.createElement(match[1]); element.id = match[2];
@@ -150,6 +151,7 @@ async function fixture(initialBooks = [], options = {}) {
     environment.clearInterval = (id) => environment.intervals.delete(id);
   }
   environment.speechSynthesis.getVoices = () => [];
+  options.onStart?.({ document, environment, store });
   const app = await startApp(document, environment, { LibraryStore: class { constructor() { return store; } }, ReaderController: Reader, ...(options.FamilySync ? { FamilySync: options.FamilySync } : {}), ...(options.CloudSync ? { CloudSync: options.CloudSync } : {}) });
   const $ = (id) => document.getElementById(id);
   const click = async (id) => { $(id).click(); await settle(); };
@@ -642,10 +644,27 @@ function cloudDouble(options = {}) {
   class Sync {
     constructor(configuration) {
       instance = this; this.options = configuration; this.saves = []; this.deletes = []; this.deleteExpectations = []; this.syncs = []; this.trash = clone(options.trash || []); this.restores = [];
-      this.state = { mode: 'cloud', connected: true, pending: false, busy: false, status: '家庭書架已連接。', pairingURL: 'https://family-reading.example/#family=family-one&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&access=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA', ...options.state };
+      this.logins = []; this.passwordChanges = []; this.logouts = 0;
+      this.state = { mode: 'cloud', authentication: 'password', id: 'family-one', loginRequired: false, connected: true, pending: false, busy: false, status: '家庭書架已連接。', ...options.state };
     }
     emit(partial = {}) { Object.assign(this.state, partial); this.options.onStatus(this.state); }
-    async initialize() { this.emit(); if (options.initializeError) throw new Error(options.initializeError); }
+    async initialize() {
+      this.emit();
+      if (options.initialize) await options.initialize(this);
+      if (options.hydrate) { this.options.store.books = clone(options.hydrate); await this.options.onLibrary(); }
+      if (options.initializeError) throw new Error(options.initializeError);
+    }
+    async login(password) {
+      this.logins.push(password); this.emit({ busy: true });
+      try {
+        if (options.login) await options.login(password, this);
+        if (options.loginBooks) this.options.store.books = clone(options.loginBooks);
+        this.emit({ connected: true, loginRequired: false });
+        await this.options.onLibrary();
+      } finally { this.emit({ busy: false }); }
+    }
+    async changePassword(current, next) { this.passwordChanges.push({ current, next }); if (options.changePassword) await options.changePassword(current, next, this); }
+    async logout() { this.logouts += 1; this.emit({ connected: false, loginRequired: true }); if (options.logout) await options.logout(this); }
     canEdit(item) { return !item.familyId && (!item.cloudFamilyId || (this.state.connected && item.cloudFamilyId === 'family-one')); }
     async saveBook(input, expected) {
       this.saves.push({ input: clone(input), expected: clone(expected) });
@@ -658,7 +677,6 @@ function cloudDouble(options = {}) {
     }
     async deleteBook(id, expected) { this.deletes.push(id); this.deleteExpectations.push(clone(expected)); await this.options.store.deleteBook(id); this.emit({ pending: Boolean(options.pendingDelete) }); }
     async sync(input) { this.syncs.push(clone(input)); return { skipped: true }; }
-    async disconnect() { this.emit({ connected: false, pairingURL: undefined }); }
     async listDeleted() { return clone(this.trash); }
     async restoreDeleted(trashId) {
       this.restores.push(trashId);
@@ -678,8 +696,9 @@ test('cloud shelves use the ordinary save action without a publication panel', a
   const sync = cloudDouble();
   const f = await fixture([], { CloudSync: sync.CloudSync });
   assert.equal(f.$('manager-panel').hidden, true);
-  assert.equal(f.$('cloud-sharing').hidden, false);
-  assert.equal(f.$('cloud-pairing-details').hidden, true);
+  assert.equal(f.$('family-settings').hidden, true);
+  assert.equal(f.$('password-settings').hidden, false);
+  assert.equal(f.$('shelf-sync').hidden, true);
   await f.click('add-first'); f.setEditor('家庭新增', '  手機加入的全文。\n保留段落。  ');
   f.$('editor-form').dispatch('submit'); await settle();
   assert.equal(sync.current.saves.length, 1);
@@ -688,6 +707,121 @@ test('cloud shelves use the ordinary save action without a publication panel', a
   assert.equal(f.$('save-book').textContent, '儲存');
   assert.match(f.$('shelf-storage-note').textContent, /全家共用/);
   assert.doesNotMatch(f.$('shelf-storage-note').textContent, /發布|電腦/);
+});
+
+test('cloud initialization keeps cached books hidden until the latest pull finishes', async () => {
+  const waiting = deferred(), shown = []; let context;
+  const sync = cloudDouble({ initialize: () => waiting.promise, hydrate: [book('latest')] });
+  const started = fixture([book('cached')], { CloudSync: sync.CloudSync, onStart(value) {
+    context = value;
+    for (const name of ['shelf', 'editor', 'reader', 'settings']) {
+      const node = value.document.getElementById(name + '-view'); let hidden = node.hidden;
+      Object.defineProperty(node, 'hidden', { get: () => hidden, set(next) { hidden = next; if (!next) shown.push(name); } });
+    }
+  } });
+  await settle();
+  assert.deepEqual(shown, []);
+  assert.equal(context.document.getElementById('login-loading').hidden, false);
+  assert.equal(context.document.getElementById('login-form').hidden, true);
+  assert.equal(context.document.getElementById('book-grid').children.length, 0);
+  waiting.resolve(); const f = await started;
+  assert.deepEqual(shown, ['shelf']);
+  assert.match(f.cover(0).getAttribute('aria-label'), /latest/);
+  assert.equal(f.$('login-view').hidden, true);
+});
+
+test('password login waits for the latest library and permits a four digit password', async () => {
+  const waiting = deferred();
+  const sync = cloudDouble({ state: { connected: false, loginRequired: true }, login: async (_password, client) => {
+    client.emit({ connected: true, loginRequired: false }); await waiting.promise;
+  }, loginBooks: [book('latest-login')] });
+  const f = await fixture([book('old-cache')], { CloudSync: sync.CloudSync });
+  assert.equal(f.app.getView(), 'login');
+  f.$('login-password').value = '2468'; f.$('login-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.$('shelf-view').hidden, true);
+  assert.equal(f.$('login-loading').hidden, false);
+  assert.equal(f.$('login-form').hidden, true);
+  waiting.resolve(); await settle();
+  assert.deepEqual(sync.current.logins, ['2468']);
+  assert.equal(f.app.getView(), 'shelf');
+  assert.match(f.cover(0).getAttribute('aria-label'), /latest-login/);
+  assert.equal(f.$('login-password').value, '');
+  assert.equal(f.$('open-settings').disabled, false);
+});
+
+test('wrong passwords remain inline and can immediately be retried', async () => {
+  const sync = cloudDouble({ state: { connected: false, loginRequired: true }, login: async (password) => {
+    if (password !== '2468') throw new Error('家庭密碼不正確，請再試一次。');
+  } });
+  const f = await fixture([book('private')], { CloudSync: sync.CloudSync });
+  for (const password of ['wrong-one', 'wrong-two', 'wrong-three']) {
+    f.$('login-password').value = password; f.$('login-form').dispatch('submit'); await settle();
+    assert.equal(f.app.getView(), 'login');
+    assert.equal(f.$('login-form').hidden, false);
+    assert.equal(f.$('login-error').hidden, false);
+    assert.match(f.$('login-error').textContent, /密碼不正確/);
+    assert.equal(f.$('login-password').value, password);
+    assert.equal(f.$('login-submit').disabled, false);
+    assert.equal(f.$('shelf-view').hidden, true);
+  }
+  f.$('login-password').value = '2468'; f.$('login-form').dispatch('submit'); await settle();
+  assert.equal(sync.current.logins.length, 4);
+  assert.equal(f.app.getView(), 'shelf');
+});
+
+test('password change validates confirmation and keeps this device signed in', async () => {
+  const sync = cloudDouble(), f = await fixture([], { CloudSync: sync.CloudSync });
+  await f.click('open-settings');
+  f.$('current-password').value = 'old-fixture'; f.$('new-password').value = '2468'; f.$('confirm-password').value = '2469';
+  f.$('password-form').dispatch('submit'); await settle();
+  assert.match(f.$('password-error').textContent, /兩次/);
+  assert.equal(sync.current.passwordChanges.length, 0);
+  f.$('confirm-password').value = '2468'; f.$('password-form').dispatch('submit'); await settle();
+  assert.deepEqual(sync.current.passwordChanges, [{ current: 'old-fixture', next: '2468' }]);
+  assert.equal(f.app.getView(), 'settings');
+  assert.equal(sync.current.state.connected, true);
+  assert.equal(f.$('password-success').hidden, false);
+  assert.match(f.$('password-success').textContent, /這部裝置可繼續使用。其他裝置需要重新登入/);
+  for (const id of ['current-password', 'new-password', 'confirm-password']) assert.equal(f.$(id).value, '');
+});
+
+test('a rejected current password leaves the change form available with its input', async () => {
+  const sync = cloudDouble({ changePassword: async () => { throw new Error('目前的家庭密碼不正確，請再試一次。'); } });
+  const f = await fixture([], { CloudSync: sync.CloudSync }); await f.click('open-settings');
+  f.$('current-password').value = 'wrong-fixture'; f.$('new-password').value = '2468'; f.$('confirm-password').value = '2468';
+  f.$('password-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'settings');
+  assert.equal(f.$('password-error').hidden, false);
+  assert.match(f.$('password-error').textContent, /目前的家庭密碼不正確/);
+  assert.equal(f.$('new-password').value, '2468');
+  assert.equal(f.$('change-password').disabled, false);
+});
+
+test('expired cloud authentication stops reading and requires login', async () => {
+  const sync = cloudDouble(), f = await fixture([book('reading-private')], { CloudSync: sync.CloudSync });
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'reader');
+  sync.current.emit({ loginRequired: true, connected: false });
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.app.reader.book, null);
+  assert.equal(f.$('reader-view').hidden, true);
+  f.environment.dispatch('online'); await settle();
+  assert.equal(sync.current.syncs.length, 0);
+});
+
+test('expired authentication preserves unsaved editor text through the next login', async () => {
+  const sync = cloudDouble(), f = await fixture([], { CloudSync: sync.CloudSync });
+  await f.click('add-first'); f.setEditor('尚未儲存的課文', '  原樣保留的手打文字。\n\n下一段。  ');
+  sync.current.emit({ loginRequired: true, connected: false });
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.$('editor-view').hidden, true);
+  assert.equal(f.environment.dispatch('beforeunload').defaultPrevented, true);
+  f.$('login-password').value = '2468'; f.$('login-form').dispatch('submit'); await settle();
+  assert.equal(f.app.getView(), 'editor');
+  assert.equal(f.$('book-title').value, '尚未儲存的課文');
+  assert.equal(f.$('book-text').value, '  原樣保留的手打文字。\n\n下一段。  ');
+  assert.equal(f.store.saves.length, 0);
 });
 
 test('cloud shared lessons can be edited with the version observed by the editor', async () => {
@@ -747,17 +881,20 @@ test('cloud changes retain their input when durable local saving fails', async (
   assert.equal(f.$('save-book').disabled, false);
 });
 
-test('cloud sharing is revealed on demand and disconnect removes the visible link', async () => {
+test('cloud settings use shared password controls and logout returns to login', async () => {
   const sync = cloudDouble();
-  const f = await fixture([], { CloudSync: sync.CloudSync });
-  assert.equal(f.$('cloud-pairing-details').hidden, true);
-  await f.click('show-cloud-pairing');
-  assert.equal(f.$('cloud-pairing-details').hidden, false);
-  assert.equal(f.$('cloud-pairing-url').value, sync.current.state.pairingURL);
-  await sync.current.disconnect();
-  assert.equal(f.$('cloud-sharing').hidden, true);
-  assert.equal(f.$('cloud-pairing-details').hidden, true);
-  assert.equal(f.$('cloud-pairing-url').value, '');
+  const f = await fixture([book('retained')], { CloudSync: sync.CloudSync });
+  await f.click('open-settings');
+  assert.equal(f.$('password-settings').hidden, false);
+  assert.equal(f.$('connect-family-form').hidden, true);
+  assert.equal(f.$('sync-family').hidden, true);
+  assert.equal(f.$('disconnect-family').hidden, true);
+  await f.click('logout');
+  assert.equal(sync.current.logouts, 1);
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.$('login-form').hidden, false);
+  for (const name of ['shelf', 'editor', 'reader', 'settings']) assert.equal(f.$(name + '-view').hidden, true);
+  assert.equal(f.store.books[0].id, 'retained');
 });
 
 test('cloud startup preserves standalone books and labels them as local', async () => {
@@ -767,6 +904,29 @@ test('cloud startup preserves standalone books and labels them as local', async 
   assert.equal(sync.current.deletes.length, 0);
   assert.equal(f.store.books[0].id, 'original-local');
   assert.equal(f.$('book-grid').children[0].children.find((element) => element.className === 'family-book-label').textContent, '只在這部裝置');
+});
+
+test('an offline logout still gates the device and explains that the server session is pending', async () => {
+  const status = '這部裝置已登出。暫時無法連到伺服器，重新連網後請再確認登出。';
+  const sync = cloudDouble({ logout: async (client) => { client.emit({ status }); throw new Error('offline'); } });
+  const f = await fixture([book('cached-logout')], { CloudSync: sync.CloudSync }); await f.click('open-settings');
+  f.$('current-password').value = 'old-fixture';
+  await f.click('logout');
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.$('login-error').textContent, status);
+  assert.equal(f.$('login-error').hidden, false);
+  assert.equal(f.$('current-password').value, '');
+  assert.equal(f.store.books.length, 1);
+});
+
+test('a remembered offline device labels its cached library as waiting for the latest version', async () => {
+  const status = '目前離線，先顯示這部裝置已保存的課文。連網後會自動讀取最新版本。';
+  const sync = cloudDouble({ state: { offline: true, stale: true, status } });
+  const f = await fixture([book('offline-cache')], { CloudSync: sync.CloudSync });
+  assert.equal(f.app.getView(), 'shelf');
+  assert.equal(f.$('shelf-storage-note').textContent, status);
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'reader');
 });
 
 test('cloud mode keeps legacy shared lessons read-only', async () => {
@@ -809,22 +969,40 @@ test('cloud shelf polling pauses in the background and is removed on destruction
   f.document.visibilityState = 'visible';
   interval.callback(); await settle();
   assert.equal(sync.current.syncs.length, 1);
+  assert.equal(sync.current.syncs[0], undefined);
   f.app.destroy();
   assert.equal(f.environment.intervals.size, 0);
   interval.callback(); await settle();
   assert.equal(sync.current.syncs.length, 1);
 });
 
-test('an initial cloud connection locks adding until it succeeds or fails', async () => {
-  const sync = cloudDouble({ state: { connected: false } });
-  const f = await fixture([], { CloudSync: sync.CloudSync });
-  sync.current.emit({ connected: false, busy: true });
-  for (const id of ['add-first', 'add-book', 'edit-library']) assert.equal(f.$(id).disabled, true);
-  await f.click('add-first');
-  assert.equal(f.app.getView(), 'shelf');
+test('returning to the shelf, foregrounding and reconnecting all request a fresh pull', async () => {
+  const sync = cloudDouble(), f = await fixture([book('auto-refresh')], { CloudSync: sync.CloudSync });
+  f.environment.dispatch('online'); await settle();
+  f.environment.dispatch('pageshow'); await settle();
+  f.document.visibilityState = 'visible'; f.document.dispatch('visibilitychange'); await settle();
+  assert.deepEqual(sync.current.syncs, [{ manual: true }, { manual: true }, { manual: true }]);
+  f.cover(0).click(); await settle();
+  f.environment.dispatch('online'); await settle();
+  assert.equal(sync.current.syncs.length, 3);
+  await f.click('reader-back');
+  assert.deepEqual(sync.current.syncs[3], { manual: true });
+  await sync.current.options.onLibrary(); await settle();
+  assert.equal(sync.current.syncs.length, 4, 'a library callback does not schedule another pull');
+});
+
+test('an unauthenticated cloud connection keeps every content screen locked', async () => {
+  const sync = cloudDouble({ state: { connected: false, loginRequired: true } });
+  const f = await fixture([book('private')], { CloudSync: sync.CloudSync });
+  assert.equal(f.app.getView(), 'login');
+  for (const id of ['add-first', 'add-book', 'edit-library', 'open-settings']) assert.equal(f.$(id).disabled, true, id);
+  await f.click('add-first'); await f.click('open-settings');
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'login');
   sync.current.emit({ busy: false });
   await f.click('add-first');
-  assert.equal(f.app.getView(), 'editor');
+  assert.equal(f.app.getView(), 'login');
+  for (const name of ['shelf', 'editor', 'reader', 'settings']) assert.equal(f.$(name + '-view').hidden, true);
 });
 
 test('cloud settings can restore a locally retained deletion as a new shared lesson', async () => {
@@ -875,17 +1053,30 @@ class IntegrationLibrary extends RealLibraryStore {
 }
 
 async function realCloudFixture() {
-  const familyId = webcrypto.randomUUID(), key = newFamilyKey(webcrypto), access = newFamilyKey(webcrypto);
+  const familyId = webcrypto.randomUUID(), key = newFamilyKey(webcrypto);
   const keyHash = await cloudKeyHash(key, webcrypto), rows = new Map(), mutations = new Map();
-  const link = createCloudPairingURL('https://family-ui.example/', { id: familyId, key, access });
   const response = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-  const backend = { offline: false, rows,
-    async fetch(address, options = {}) {
+  const backend = { offline: false, rows, password: 'fixture-2468', sessionVersion: 1,
+    async fetch(session, address, options = {}) {
       if (backend.offline) throw new TypeError('offline');
-      if (options.headers?.Authorization !== 'Bearer ' + access) return response({}, 401);
+      assert.equal(options.credentials, 'same-origin');
+      assert.equal(options.headers?.Authorization, undefined);
       const url = new URL(address);
+      const body = options.body ? JSON.parse(options.body) : {};
+      const authenticated = () => response({ authenticated: true, id: familyId, key, keyHash });
+      if (url.pathname === '/api/login') {
+        if (body.password !== backend.password) return response({}, 401);
+        session.version = backend.sessionVersion; return authenticated();
+      }
+      if (url.pathname === '/api/logout') { session.version = 0; return response({ authenticated: false }); }
+      if (session.version !== backend.sessionVersion) return response({}, 401);
+      if (url.pathname === '/api/session') return authenticated();
+      if (url.pathname === '/api/password') {
+        if (body.currentPassword !== backend.password) return response({}, 400);
+        backend.password = body.newPassword; backend.sessionVersion += 1; session.version = backend.sessionVersion; return authenticated();
+      }
       if (url.pathname === '/api/family') return response({ id: familyId, keyHash, books: [...rows.values()].filter((row) => !row.deleted), deleted: [...rows.values()].filter((row) => row.deleted).map(({ id, version }) => ({ id, version })) });
-      const id = url.pathname.split('/').at(-1), body = JSON.parse(options.body);
+      const id = url.pathname.split('/').at(-1);
       if (mutations.has(body.mutationId)) return response(mutations.get(body.mutationId));
       const existing = rows.get(id);
       if ((existing?.version || 0) !== body.baseVersion) return response({}, 409);
@@ -895,9 +1086,14 @@ async function realCloudFixture() {
     },
   };
   const device = async () => {
-    const location = new URL(link), metadata = { value: null, async get() { return clone(this.value); }, async set(value) { this.value = clone(value); }, async clear() { this.value = null; } };
+    const location = new URL('https://family-ui.example/'), session = { version: 0 };
+    const metadata = { value: null, async get() { return clone(this.value); }, async set(value) { this.value = clone(value); }, async clear() { this.value = null; } };
     class Client extends RealCloudSync { constructor(configuration) { super({ ...configuration, metadata }); } }
-    return fixture([], { store: new IntegrationLibrary(), CloudSync: Client, location, environment: { crypto: webcrypto, history: { replaceState(_state, _title, next) { location.href = new URL(next, location.href).href; } }, fetch: (url, options) => backend.fetch(url, options) } });
+    const f = await fixture([], { store: new IntegrationLibrary(), CloudSync: Client, location, environment: { crypto: webcrypto, history: { replaceState(_state, _title, next) { location.href = new URL(next, location.href).href; } }, fetch: (url, options) => backend.fetch(session, url, options) } });
+    assert.equal(f.app.getView(), 'login');
+    f.$('login-password').value = backend.password; f.$('login-form').dispatch('submit');
+    await settleUntil(() => f.app.getView() === 'shelf');
+    return f;
   };
   return { device, backend, key };
 }
@@ -955,15 +1151,35 @@ test('real cloud UI keeps an offline save and later restores a removed lesson as
   assert.equal(f.app.family.state.pending, false);
 });
 
-test('disconnect refreshes cloud shelf controls so retained lessons become read-only', async () => {
+test('changing the real shared password keeps this device and gates another device on its next request', async () => {
+  const server = await realCloudFixture(), first = await server.device(), second = await server.device();
+  await first.click('open-settings');
+  first.$('current-password').value = server.backend.password;
+  first.$('new-password').value = '1357'; first.$('confirm-password').value = '1357';
+  first.$('password-form').dispatch('submit');
+  await settleUntil(() => !first.$('password-success').hidden);
+  assert.equal(first.app.getView(), 'settings');
+  assert.equal(first.app.family.state.connected, true);
+  await first.app.family.sync({ manual: true });
+  await second.app.family.sync({ manual: true }).catch(() => {});
+  assert.equal(second.app.getView(), 'login');
+  assert.equal(second.$('shelf-view').hidden, true);
+  second.$('login-password').value = '1357'; second.$('login-form').dispatch('submit');
+  await settleUntil(() => second.app.getView() === 'shelf');
+  assert.equal(second.app.family.state.connected, true);
+});
+
+test('logout keeps cached cloud lessons behind the login screen', async () => {
   const sync = cloudDouble();
   const shared = { ...book('disconnect-view'), cloudFamilyId: 'family-one', cloudBookId: 'source-disconnect', cloudVersion: 1, cloudLocalRevision: 1 };
   const f = await fixture([shared], { CloudSync: sync.CloudSync });
   await f.click('edit-library');
   assert.match(f.cover(0).getAttribute('aria-label'), /^編輯 /);
-  await f.click('open-settings'); await f.click('disconnect-family');
-  f.$('confirm-dialog').close('accept'); await settle();
-  assert.match(f.cover(0).getAttribute('aria-label'), /^閱讀 /);
-  assert.equal(f.$('book-grid').children[0].children.some((element) => element.className === 'delete-book'), false);
+  await f.click('open-settings'); await f.click('logout');
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.$('shelf-view').hidden, true);
+  f.cover(0).click(); await settle();
+  assert.equal(f.app.getView(), 'login');
+  assert.equal(f.app.reader.opened.length, 0);
   assert.equal(f.store.books.length, 1);
 });

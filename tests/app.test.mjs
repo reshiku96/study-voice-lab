@@ -89,10 +89,19 @@ test('confirmations, editor errors and voice refresh feedback are wired', () => 
   for (const required of ['store.inspectBackup(input)', 'store.importBackup(input)', 'dialog.showModal()', 'store.savePosition(id, anchor, expectedText)']) assert.ok(source.includes(required));
 });
 
-test('cloud UI keeps the ordinary save control and provides private family sharing', () => {
+test('cloud UI keeps ordinary saving and provides a single shared password login', () => {
   assert.match(html, /id="save-book"[^>]*>儲存<\/button>/);
-  assert.match(html, /id="cloud-pairing-details"[^>]*hidden/);
-  assert.match(html, /取得連結的人可以閱讀及修改家庭課文/);
+  // HTML maxlength counts UTF-16 units. Validation counts at most 128 Unicode characters.
+  assert.match(html, /id="login-password"[^>]*type="password"[^>]*minlength="1"[^>]*maxlength="256"/);
+  assert.match(html, /id="login-submit"[^>]*>登入</);
+  assert.match(html, /登入後會記住這部裝置/);
+  assert.doesNotMatch(html + source, /cloud-pairing|cloud-sharing|show-cloud-pairing/);
+  const login = html.slice(html.indexOf('<section id="login-view"'), html.indexOf('<section id="shelf-view"'));
+  assert.equal(login.split('<input ').length - 1, 1);
+  assert.doesNotMatch(login, /type="(?:email|text)"|value=|帳號|account|二維碼|QR/);
+  for (const name of ['shelf', 'editor', 'reader', 'settings']) assert.match(html, new RegExp('id="' + name + '-view"[^>]*hidden'));
+  for (const id of ['current-password', 'new-password', 'confirm-password', 'logout']) assert.ok(html.includes('id="' + id + '"'));
+  assert.match(source, /其他裝置需要重新登入/);
   assert.match(source, /family\.saveBook\(toSave, \{ expectedVersion: editorCloudVersion, expectedLocalRevision: editorLocalRevision \}\)/);
   assert.match(source, /family\.deleteBook\(book\.id, \{ expectedVersion: book\.cloudVersion, expectedLocalRevision: book\.cloudLocalRevision \}\)/);
   assert.doesNotMatch(html, /儲存並同步/);

@@ -1,6 +1,9 @@
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const encoder = new TextEncoder();
+export const PASSWORD_ITERATIONS = 100000;
+export const SESSION_SECONDS = 365 * 24 * 60 * 60;
+const SESSION_COOKIE = '__Host-study_session';
 export const MAX_ENVELOPE_BYTES = 1536 * 1024;
 export const MAX_LIBRARY_BYTES = 5 * 1024 * 1024;
 export const MAX_BOOKS = 500;
@@ -26,9 +29,11 @@ const invalid = () => new APIError(400, '課文資料格式不正確，原有內
 const json = (status, value, extra = {}) => new Response(JSON.stringify(value), { status, headers: {
   ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra,
 } });
-const errorResponse = (error) => error instanceof APIError
-  ? json(error.status, { error: error.message })
-  : json(503, { error: '家庭書架暫時未能連線，這部裝置的課文已保留，請稍後再試。' });
+const errorResponse = (error, authentication = false) => {
+  const status = error instanceof APIError ? error.status : 503;
+  const message = error instanceof APIError ? error.message : '家庭書架暫時未能連線，這部裝置的課文已保留，請稍後再試。';
+  return json(status, { ...(authentication ? { authenticated: false } : {}), error: message });
+};
 
 async function digest(value) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
@@ -41,26 +46,138 @@ function base64url(value, bytes) {
     return (bytes === undefined || decoded.length === bytes) && btoa(decoded).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') === value;
   } catch { return false; }
 }
-async function authorize(request, env, url) {
-  if (!ID.test(env.FAMILY_ID || '') || !/^[a-f0-9]{64}$/.test(env.FAMILY_ACCESS_HASH || '') || !/^[a-f0-9]{64}$/.test(env.FAMILY_KEY_HASH || '') || !env.LIBRARY_DB) {
+function equal(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string' || left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index += 1) difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  return difference === 0;
+}
+async function configured(env) {
+  if (!ID.test(env.FAMILY_ID || '') || !TOKEN.test(env.FAMILY_ENCRYPTION_KEY || '') || !base64url(env.FAMILY_ENCRYPTION_KEY, 32) || !/^[a-f0-9]{64}$/.test(env.FAMILY_KEY_HASH || '') || !env.LIBRARY_DB) {
     throw new APIError(503, '家庭書架尚未準備好，請稍後再試。');
   }
+  if (!equal(await digest(env.FAMILY_ENCRYPTION_KEY), env.FAMILY_KEY_HASH)) throw new APIError(503, '家庭書架尚未準備好，請稍後再試。');
+}
+function checkOrigin(request, url) {
   const origin = request.headers.get('Origin');
   if ((origin && origin !== url.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
     throw new APIError(403, '請從家庭書架網頁使用這個功能。');
   }
-  const header = request.headers.get('Authorization') || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  if (!TOKEN.test(token) || !base64url(token, 32)) throw new APIError(401, '請先使用私人家庭連結加入書架。');
-  const actual = await digest(token);
-  let difference = 0;
-  for (let index = 0; index < actual.length; index += 1) difference |= actual.charCodeAt(index) ^ env.FAMILY_ACCESS_HASH.charCodeAt(index);
-  if (difference) throw new APIError(401, '家庭連結已失效，請向家人取得最新連結。');
+  if (['POST', 'PUT', 'DELETE'].includes(request.method) && origin !== url.origin) throw new APIError(403, '請從家庭書架網頁使用這個功能。');
 }
-async function readBody(request) {
+function checkJSON(request) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get('Content-Type') || '')) {
     throw new APIError(415, '請使用家庭書架網頁儲存課文。');
   }
+}
+function sessionToken(request) {
+  const values = (request.headers.get('Cookie') || '').split(';').map((value) => value.trim()).filter((value) => value.startsWith(SESSION_COOKIE + '='));
+  if (values.length !== 1) return '';
+  const token = values[0].slice(SESSION_COOKIE.length + 1);
+  return TOKEN.test(token) && base64url(token, 32) ? token : '';
+}
+function cookie(token, seconds = SESSION_SECONDS) {
+  return `${SESSION_COOKIE}=${token}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=${seconds}`;
+}
+function randomToken(bytes = 32) {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(bytes)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function activeSessionSQL() {
+  return `SELECT s.token_hash, s.auth_version, s.expires_at FROM family_sessions s
+    JOIN family_auth a ON a.singleton = 1 AND a.version = s.auth_version
+    WHERE s.token_hash = ? AND s.expires_at > ?`;
+}
+async function authorize(request, env) {
+  const token = sessionToken(request);
+  if (!token) throw new APIError(401, '請先輸入家庭密碼。');
+  const tokenHash = await digest(token);
+  const result = await env.LIBRARY_DB.prepare(activeSessionSQL()).bind(tokenHash, Date.now()).all();
+  if (!result.success) throw new Error('Unavailable session');
+  const session = result.results?.[0];
+  if (!session) throw new APIError(401, '請先輸入家庭密碼。');
+  return { ...session, token };
+}
+async function authentication(env) {
+  const result = await env.LIBRARY_DB.prepare('SELECT password_salt, password_hash, iterations, version FROM family_auth WHERE singleton = 1').all();
+  if (!result.success) throw new Error('Unavailable authentication');
+  const auth = result.results?.[0];
+  if (!auth || !base64url(auth.password_salt, 16) || !/^[a-f0-9]{64}$/.test(auth.password_hash || '') || !Number.isSafeInteger(auth.iterations) || auth.iterations < 1 || auth.iterations > PASSWORD_ITERATIONS || !Number.isSafeInteger(auth.version) || auth.version < 1) throw new APIError(503, '家庭書架尚未準備好，請稍後再試。');
+  return auth;
+}
+function passwordValue(value) {
+  return typeof value === 'string' && value.length > 0 && Array.from(value).length <= 128;
+}
+async function passwordHash(password, salt, iterations) {
+  const material = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const decodedSalt = Uint8Array.from(atob(salt.replace(/-/g, '+').replace(/_/g, '/')), (character) => character.charCodeAt(0));
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: decodedSalt, iterations, hash: 'SHA-256' }, material, 256));
+  return Array.from(bits, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+function authenticated(env, token) {
+  return json(200, { authenticated: true, id: env.FAMILY_ID, key: env.FAMILY_ENCRYPTION_KEY, keyHash: env.FAMILY_KEY_HASH }, { 'Set-Cookie': cookie(token) });
+}
+async function login(request, env) {
+  const input = await readBody(request);
+  if (!object(input) || Object.keys(input).join(',') !== 'password' || !passwordValue(input.password)) throw new APIError(400, '請輸入 1 至 128 個字元的家庭密碼。');
+  const auth = await authentication(env);
+  if (!equal(await passwordHash(input.password, auth.password_salt, auth.iterations), auth.password_hash)) throw new APIError(401, '密碼不正確，請再試。');
+  const token = randomToken(), tokenHash = await digest(token), now = Date.now();
+  const results = await env.LIBRARY_DB.batch([
+    env.LIBRARY_DB.prepare(`INSERT INTO family_sessions (token_hash, auth_version, created_at, expires_at)
+      SELECT ?, version, ?, ? FROM family_auth WHERE singleton = 1 AND version = ? AND password_hash = ?`)
+      .bind(tokenHash, now, now + SESSION_SECONDS * 1000, auth.version, auth.password_hash),
+    env.LIBRARY_DB.prepare(activeSessionSQL()).bind(tokenHash, now),
+  ]);
+  if (results.some((result) => !result.success)) throw new Error('Unavailable login');
+  if (!results[1].results?.length) throw new APIError(401, '密碼已更新，請使用最新密碼登入。');
+  return authenticated(env, token);
+}
+async function resumeSession(request, env) {
+  const session = await authorize(request, env), now = Date.now();
+  const results = await env.LIBRARY_DB.batch([
+    env.LIBRARY_DB.prepare(`UPDATE family_sessions SET expires_at = ? WHERE token_hash = ? AND expires_at > ?
+      AND auth_version = (SELECT version FROM family_auth WHERE singleton = 1)`)
+      .bind(now + SESSION_SECONDS * 1000, session.token_hash, now),
+    env.LIBRARY_DB.prepare(activeSessionSQL()).bind(session.token_hash, now),
+  ]);
+  if (results.some((result) => !result.success)) throw new Error('Unavailable session');
+  if (!results[1].results?.length) throw new APIError(401, '請先輸入家庭密碼。');
+  return authenticated(env, session.token);
+}
+async function logout(request, env) {
+  checkJSON(request);
+  const token = sessionToken(request);
+  if (token) {
+    const result = await env.LIBRARY_DB.prepare('DELETE FROM family_sessions WHERE token_hash = ?').bind(await digest(token)).all();
+    if (!result.success) throw new Error('Unavailable logout');
+  }
+  return json(200, { authenticated: false }, { 'Set-Cookie': cookie('', 0) });
+}
+async function changePassword(request, env) {
+  const session = await authorize(request, env), input = await readBody(request);
+  if (!object(input) || Object.keys(input).sort().join(',') !== 'currentPassword,newPassword' || !passwordValue(input.currentPassword) || !passwordValue(input.newPassword)) throw new APIError(400, '請輸入 1 至 128 個字元的家庭密碼。');
+  const auth = await authentication(env);
+  if (auth.version !== session.auth_version) throw new APIError(401, '請先輸入家庭密碼。');
+  if (!equal(await passwordHash(input.currentPassword, auth.password_salt, auth.iterations), auth.password_hash)) throw new APIError(400, '目前密碼不正確，請再試。');
+  const salt = randomToken(16), hash = await passwordHash(input.newPassword, salt, PASSWORD_ITERATIONS);
+  const token = randomToken(), tokenHash = await digest(token), now = Date.now();
+  const results = await env.LIBRARY_DB.batch([
+    env.LIBRARY_DB.prepare(`UPDATE family_auth SET password_salt = ?, password_hash = ?, iterations = ?, version = version + 1, updated_at = ?
+      WHERE singleton = 1 AND version = ? AND password_hash = ? AND EXISTS (
+        SELECT 1 FROM family_sessions WHERE token_hash = ? AND auth_version = ? AND expires_at > ?)`)
+      .bind(salt, hash, PASSWORD_ITERATIONS, now, auth.version, auth.password_hash, session.token_hash, auth.version, now),
+    env.LIBRARY_DB.prepare(`INSERT INTO family_sessions (token_hash, auth_version, created_at, expires_at)
+      SELECT ?, version, ?, ? FROM family_auth WHERE singleton = 1 AND version = ? AND password_hash = ?`)
+      .bind(tokenHash, now, now + SESSION_SECONDS * 1000, auth.version + 1, hash),
+    env.LIBRARY_DB.prepare('DELETE FROM family_sessions WHERE auth_version <> (SELECT version FROM family_auth WHERE singleton = 1)'),
+    env.LIBRARY_DB.prepare(activeSessionSQL()).bind(tokenHash, now),
+  ]);
+  if (results.some((result) => !result.success)) throw new Error('Unavailable password change');
+  if (!results[3].results?.length) throw new APIError(401, '密碼已更新，請使用最新密碼登入。');
+  return authenticated(env, token);
+}
+async function readBody(request) {
+  checkJSON(request);
   const size = request.headers.get('Content-Length');
   if (size !== null && (!/^\d+$/.test(size) || Number(size) > MAX_BODY_BYTES)) throw new APIError(413, '這篇課文太大，尚未上傳。');
   if (!request.body) throw invalid();
@@ -140,16 +257,23 @@ async function mutate(request, env, id) {
 }
 
 export async function fetchFamily(request, env) {
+  let authenticationRoute = false;
   try {
     const url = new URL(request.url);
     if (/[%]2[fFeE]|[%]5[cC]|\\/.test(url.pathname)) throw new APIError(404, '找不到頁面。');
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-      await authorize(request, env, url);
+      authenticationRoute = ['/api/session', '/api/login', '/api/logout', '/api/password'].includes(url.pathname);
+      await configured(env);
+      checkOrigin(request, url);
       if (url.search) throw invalid();
+      if (url.pathname === '/api/session' && request.method === 'GET') return await resumeSession(request, env);
+      if (url.pathname === '/api/login' && request.method === 'POST') return await login(request, env);
+      if (url.pathname === '/api/logout' && request.method === 'POST') return await logout(request, env);
+      if (url.pathname === '/api/password' && request.method === 'POST') return await changePassword(request, env);
+      await authorize(request, env);
       if (url.pathname === '/api/family' && request.method === 'GET') return await readLibrary(env);
       const match = /^\/api\/books\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/.exec(url.pathname);
       if (match && ['PUT', 'DELETE'].includes(request.method)) {
-        if (request.headers.get('Origin') !== url.origin) throw new APIError(403, '請從家庭書架網頁儲存課文。');
         return await mutate(request, env, match[1]);
       }
       throw new APIError(404, '找不到這個家庭書架操作。');
@@ -168,7 +292,7 @@ export async function fetchFamily(request, env) {
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) headers.set(name, value);
     if (['/', '/index.html', '/sw.js', '/cloud-config.js'].includes(url.pathname)) headers.set('Cache-Control', 'no-cache');
     return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, authenticationRoute); }
 }
 
 export default { fetch: fetchFamily };
