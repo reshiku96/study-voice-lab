@@ -41,6 +41,8 @@ export class ReaderController {
     this.count = 1;
     this.anchor = 0;
     this.stride = 0;
+    this.layout = 'columns';
+    this.pageTops = [0];
     this.offsets = [];
     this.lines = [];
     this.active = null;
@@ -56,6 +58,8 @@ export class ReaderController {
     this.listen(this.reader, 'pointerup', (event) => this.pointerUp(event));
     this.listen(this.reader, 'pointercancel', () => { this.pointer = null; this.suppressClick = true; });
     this.listen(this.environment, 'resize', () => this.reflow());
+    this.listen(this.environment, 'orientationchange', () => this.reflow());
+    this.listen(this.environment.visualViewport, 'resize', () => this.reflow());
     this.listen(this.environment, 'pagehide', () => { if (this.opened) this.stop(); });
     this.listen(this.document, 'visibilitychange', () => { if (this.document.hidden && this.opened) this.stop(); });
     this.listen(this.environment, 'keydown', (event) => {
@@ -73,7 +77,7 @@ export class ReaderController {
     });
     if (this.environment.ResizeObserver) {
       this.resizeObserver = new this.environment.ResizeObserver(() => this.reflow());
-      this.resizeObserver.observe(this.reader);
+      this.resizeObserver.observe(this.reader.parentNode || this.reader);
     }
     this.document.fonts?.ready.then(() => this.reflow()).catch(noop);
   }
@@ -199,34 +203,102 @@ export class ReaderController {
     this.frame = request(() => {
       this.frame = null;
       if (!this.opened || !this.reader.clientWidth) return;
+      // Give multi-column layout a definite height, including in a flex item.
+      // A percentage height can otherwise leave the article flowing downwards.
+      const area = this.reader.parentNode;
+      const areaStyle = area && this.environment.getComputedStyle?.(area);
+      const height = area?.clientHeight - (parseFloat(areaStyle?.paddingTop) || 0)
+        - (parseFloat(areaStyle?.paddingBottom) || 0);
+      if (height > 0) this.reader.style.height = Math.floor(height) + 'px';
+      this.layout = this.reader.dataset.layout = 'columns';
       this.reader.scrollLeft = this.reader.scrollTop = 0;
       const box = this.reader.getBoundingClientRect();
       const style = this.environment.getComputedStyle?.(this.reader);
       const columnGap = parseFloat(style?.columnGap) || 0;
       this.stride = box.width + columnGap;
       if (!this.stride) return;
-      this.count = Math.max(1, Math.round((this.reader.scrollWidth + columnGap) / this.stride));
+      let measured = this.measureLetters(box);
+      const heightAvailable = this.reader.clientHeight || box.height;
+      const glyphPages = measured.reduce((count, item) => Math.max(count,
+        Math.floor((item.left + columnGap / 2) / this.stride) + 1), 1);
+      this.count = Math.max(glyphPages, Math.ceil((this.reader.scrollWidth + columnGap - 1) / this.stride), 1);
+      // Some engines report one scrollable column even when glyph geometry
+      // extends beyond it. Confirm that the final column can actually be shown.
+      const lastColumn = (this.count - 1) * this.stride;
+      this.reader.scrollLeft = lastColumn;
+      const unreachable = Math.abs(this.reader.scrollLeft - lastColumn) > 2;
+      this.reader.scrollLeft = this.reader.scrollTop = 0;
+      const verticalOverflow = measured.some((item) => item.bottom > heightAvailable + 2 || item.top < -2);
+      this.pageTops = [0];
+      if (verticalOverflow || unreachable) {
+        this.layout = this.reader.dataset.layout = 'vertical';
+        this.reader.style.setProperty('--reader-page-height', heightAvailable + 'px');
+        measured = this.measureLetters(this.reader.getBoundingClientRect());
+        this.paginateRows(measured, heightAvailable);
+      } else {
+        for (const item of measured) item.letter.page = Math.max(0, Math.floor((item.left + columnGap / 2) / this.stride));
+      }
       this.offsets = [];
       const anchor = this.active?.boundaryAnchor ?? this.anchor;
       let target = 0;
       for (const line of this.lines) {
         for (const letter of line.letters) {
-          const rect = letter.span.getBoundingClientRect();
-          letter.page = clamp(Math.floor((rect.left - box.left + columnGap / 2) / this.stride), 0, this.count - 1);
           const offset = line.sentence.start + letter.start;
           this.offsets[letter.page] ??= offset;
           if (offset <= anchor) target = letter.page;
         }
         line.firstPage = line.letters[0]?.page || 0;
-        line.lastPage = line.letters.at(-1)?.page || line.firstPage;
+        line.lastPage = line.letters[line.letters.length - 1]?.page || line.firstPage;
       }
       this.showPage(target, false);
     });
   }
 
+  measureLetters(box) {
+    const result = [];
+    for (const line of this.lines) {
+      for (const letter of line.letters) {
+        const rect = letter.span.getBoundingClientRect();
+        result.push({ letter, left: rect.left - box.left, top: rect.top - box.top,
+          bottom: (rect.bottom ?? rect.top + rect.height) - box.top });
+      }
+    }
+    return result;
+  }
+
+  paginateRows(measured, height) {
+    // Use complete rendered rows so a page turn never drops the line that
+    // straddles an arbitrary multiple of the viewport height.
+    const rows = [];
+    for (const item of measured) {
+      let row = rows[rows.length - 1];
+      if (!row || item.top >= row.bottom - 1) {
+        row = { top: item.top, bottom: item.bottom, items: [] };
+        rows.push(row);
+      }
+      row.top = Math.min(row.top, item.top);
+      row.bottom = Math.max(row.bottom, item.bottom);
+      row.items.push(item);
+    }
+    let page = 0;
+    for (const row of rows) {
+      if (row.bottom > this.pageTops[page] + height + 1 && row.top > this.pageTops[page] + 1) {
+        this.pageTops.push(Math.max(0, Math.floor(row.top)));
+        page += 1;
+      }
+      for (const item of row.items) item.letter.page = page;
+    }
+    this.count = this.pageTops.length;
+  }
+
   showPage(page, remember = true) {
     this.page = clamp(page, 0, this.count - 1);
-    this.reader.scrollLeft = this.page * this.stride;
+    this.reader.scrollLeft = this.layout === 'vertical' ? 0 : this.page * this.stride;
+    this.reader.scrollTop = this.layout === 'vertical' ? this.pageTops[this.page] : 0;
+    const nextTop = this.pageTops[this.page + 1];
+    const clip = this.layout === 'vertical' && nextTop !== undefined
+      ? Math.max(0, this.reader.clientHeight - (nextTop - this.pageTops[this.page])) : 0;
+    this.reader.style.setProperty('--reader-page-clip', clip + 'px');
     if (remember) {
       this.anchor = this.offsets[this.page] ?? this.anchor;
       this.onPosition(this.anchor);

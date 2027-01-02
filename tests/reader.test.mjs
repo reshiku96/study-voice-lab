@@ -80,6 +80,13 @@ function fixture({ voices = [remote, cantonese, mandarin, taiwan], charsPerPage 
   environment.setTimeout = (callback) => { const id = ++token; timers.set(id, callback); return id; };
   environment.clearTimeout = (id) => timers.delete(id);
   environment.getSelection = () => ({ toString: () => selectedText });
+  environment.visualViewport = new EventTarget();
+  const observed = [];
+  environment.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { observed.push(target); }
+    disconnect() { this.disconnected = true; }
+  };
   const root = new Element('section', document), reader = new Element('div', document);
   reader.isReader = true; document.reader = reader; root.append(reader);
   const controller = new ReaderController(root, {
@@ -87,13 +94,141 @@ function fixture({ voices = [remote, cantonese, mandarin, taiwan], charsPerPage 
     onLanguage: (value) => languageChanges.push(value), onFontSize: (value) => fontChanges.push(value),
   });
   const flush = () => { while (frames.length) frames.shift()(); };
-  return { controller, root, reader, environment, document, spoken, statuses, positions, timers, languageChanges, fontChanges,
+  return { controller, root, reader, environment, document, spoken, statuses, positions, timers, languageChanges, fontChanges, observed,
     get cancelled() { return cancellations; }, set voices(value) { voices = value; },
     open(text, prefs = {}) { controller.open({ id: 'book-1', text }, prefs); flush(); }, flush,
     click(i, letter = 0) { controller.lines[i].letters[letter].span.click(); },
     selection(value) { selectedText = value; },
   };
 }
+
+function verticalFixture({ height = 100, rowCapacity = 5 } = {}) {
+  const app = fixture();
+  app.document.rowCapacity = rowCapacity;
+  app.document.viewportHeight = height;
+  app.root.clientHeight = height;
+  app.reader.clientHeight = height;
+  const viewport = () => ({ width: 300, height: app.document.viewportHeight,
+    left: 0, top: 0, right: 300, bottom: app.document.viewportHeight });
+  app.root.getBoundingClientRect = app.reader.getBoundingClientRect = viewport;
+  app.environment.getComputedStyle = () => ({ columnGap: '40px', paddingTop: '0px', paddingBottom: '0px' });
+  Object.defineProperty(app.reader, 'scrollWidth', { get: () => 300 });
+  app.openVertical = (text, preferences = {}) => {
+    app.controller.open({ id: 'vertical-book', text }, preferences);
+    for (const line of app.controller.lines) {
+      for (const letter of line.letters) {
+        letter.span.getBoundingClientRect = () => {
+          const offset = Number(letter.span.dataset.offset);
+          const top = Math.floor(offset / app.document.rowCapacity) * 40 - app.reader.scrollTop;
+          const left = offset % app.document.rowCapacity * 20 - app.reader.scrollLeft;
+          return { left, top, width: 20, height: 30, right: left + 20, bottom: top + 30 };
+        };
+      }
+    }
+    app.flush();
+  };
+  return app;
+}
+
+test('glyph positions preserve pages when scrollWidth reports one viewport', () => {
+  const app = fixture({ charsPerPage: 5 });
+  Object.defineProperty(app.reader, 'scrollWidth', { get: () => app.reader.clientWidth });
+  const text = '一二三四五六七八九十甲乙丙丁戊。';
+  app.open(text);
+  assert.equal(app.reader.textContent, text);
+  assert.equal(app.controller.getState().count, 4);
+  app.controller.turnPage(1); app.controller.turnPage(1); app.controller.turnPage(1);
+  assert.equal(app.controller.getState().page, 3);
+  assert.equal(app.spoken.length, 0);
+});
+
+test('vertical overflow falls back to complete rows and reaches the final glyph', () => {
+  const app = verticalFixture();
+  const text = '一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰。';
+  app.openVertical(text);
+  assert.equal(app.reader.textContent, text);
+  assert.equal(app.controller.layout, 'vertical');
+  assert.equal(app.reader.dataset.layout, 'vertical');
+  assert.deepEqual(app.controller.pageTops, [0, 80, 160]);
+  assert.equal(app.reader.styles.get('--reader-page-clip'), '20px');
+  while (app.controller.page < app.controller.count - 1) app.controller.turnPage(1);
+  const lines = app.controller.lines, lastLine = lines[lines.length - 1];
+  const last = lastLine.letters[lastLine.letters.length - 1];
+  const rect = last.span.getBoundingClientRect();
+  assert.ok(rect.top >= 0);
+  assert.ok(rect.bottom <= app.document.viewportHeight);
+  assert.ok(app.reader.scrollTop > 0);
+  assert.equal(app.reader.styles.get('--reader-page-clip'), '0px');
+  assert.equal(app.spoken.length, 0);
+});
+
+test('vertical reflow preserves anchors after font, orientation and viewport height changes', () => {
+  const app = verticalFixture();
+  app.openVertical('一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰。', { anchor: 16 });
+  const anchor = app.controller.anchor, initialCount = app.controller.count;
+  app.document.rowCapacity = 3;
+  app.controller.setPreferences({ fontSize: 43 }); app.flush();
+  assert.equal(app.controller.anchor, anchor);
+  assert.ok(app.controller.count > initialCount);
+  app.document.viewportHeight = app.root.clientHeight = app.reader.clientHeight = 60;
+  app.environment.visualViewport.dispatchEvent({ type: 'resize' }); app.flush();
+  const letter = app.controller.lines[0].letters.find(item => Number(item.span.dataset.offset) === anchor);
+  const rect = letter.span.getBoundingClientRect();
+  assert.equal(app.controller.anchor, anchor);
+  assert.ok(rect.top >= 0 && rect.bottom <= 60);
+  assert.equal(app.reader.style.height, '60px');
+  assert.equal(app.spoken.length, 0);
+});
+
+test('speech boundaries follow the correct vertical page with UTF-16 offsets', () => {
+  const app = verticalFixture();
+  app.openVertical('𠮷仔一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰。');
+  app.click(0);
+  app.spoken[0].onboundary({ charIndex: 20, charLength: 1 });
+  const highlighted = app.reader.querySelector('.reported'), rect = highlighted.getBoundingClientRect();
+  assert.ok(app.controller.page > 0 && app.reader.scrollTop > 0);
+  assert.ok(rect.top >= 0 && rect.bottom <= app.document.viewportHeight);
+  assert.equal(highlighted.textContent, '辛');
+  assert.equal(app.controller.getState().speaking, true);
+});
+
+test('reader height is measured from the parent content box and the parent is observed', () => {
+  const app = fixture();
+  app.root.clientHeight = 240;
+  app.environment.getComputedStyle = (element) => element === app.root
+    ? { paddingTop: '10px', paddingBottom: '6px' } : { columnGap: '40px' };
+  app.open('文章不應被裁切。');
+  assert.equal(app.reader.style.height, '224px');
+  assert.deepEqual(app.observed, [app.root]);
+});
+
+test('a blocked last-column scroll uses vertical pages and can later return to columns', () => {
+  const app = verticalFixture();
+  const text = '一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰。';
+  let blocked = true, left = 0;
+  Object.defineProperty(app.reader, 'scrollLeft', { get: () => left, set: value => { left = blocked ? 0 : value; } });
+  app.controller.open({ id: 'reachability', text });
+  for (const line of app.controller.lines) for (const letter of line.letters) {
+    letter.span.getBoundingClientRect = () => {
+      const offset = Number(letter.span.dataset.offset), vertical = app.reader.dataset.layout === 'vertical';
+      const top = (vertical ? Math.floor(offset / 5) * 40 : 0) - app.reader.scrollTop;
+      const x = (vertical ? offset % 5 * 20 : Math.floor(offset / 5) * 340) - app.reader.scrollLeft;
+      return { left: x, top, width: 20, height: 30 };
+    };
+  }
+  app.flush();
+  assert.equal(app.controller.layout, 'vertical');
+  assert.equal(app.controller.count, 3);
+  app.controller.turnPage(1);
+  const anchor = app.controller.anchor;
+  blocked = false;
+  app.environment.dispatchEvent({ type: 'orientationchange' }); app.flush();
+  assert.equal(app.controller.layout, 'columns');
+  assert.equal(app.controller.count, 6);
+  assert.equal(app.controller.anchor, anchor);
+  assert.equal(app.reader.scrollTop, 0);
+  assert.equal(app.spoken.length, 0);
+});
 
 test('voice choice strictly requires the selected dialect and a confirmed local voice', () => {
   assert.deepEqual(localVoices([remote, cantonese, mandarin], 'yue'), [cantonese]);

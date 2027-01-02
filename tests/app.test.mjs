@@ -80,6 +80,9 @@ test('CSS uses stable columns and inline characters for natural punctuation', ()
   for (const required of ['column-count:1', 'column-gap:60px', 'column-fill:auto', 'white-space:pre-wrap', '.sentence,.letter{display:inline', '100dvh']) assert.ok(css.includes(required));
   assert.match(html, /name="viewport"[^>]*viewport-fit=cover/);
   assert.doesNotMatch(html, /user-scalable=no|maximum-scale=1/);
+  assert.ok(css.includes('height:calc(100vh - 48px);height:calc(100dvh - 48px)'));
+  assert.match(css, /reading-text\[data-layout=vertical\].*column-count:auto/);
+  assert.match(css, /reading-text\[data-layout=vertical\]::after\{content:'';display:block;height:var\(--reader-page-height\)/);
 });
 
 test('confirmations, editor errors and voice refresh feedback are wired', () => {
